@@ -9,6 +9,7 @@ from compressed_tensors.offload import (
     get_execution_device,
     offload_module,
 )
+from torch.fx._symbolic_trace import is_fx_tracing
 from transformers import PreTrainedConfig
 from transformers.activations import ACT2FN
 from transformers.integrations.moe import _default_apply_gate
@@ -34,6 +35,10 @@ from .pack_helpers import (
     set_fused_param,
     stack_expert_states,
 )
+from .routing import group_expert_routes, select_expert_routes
+
+torch.fx.wrap("group_expert_routes")
+torch.fx.wrap("select_expert_routes")
 
 
 class ExpertMLP(torch.nn.Module, ABC):
@@ -601,6 +606,11 @@ class LinearExperts2D(torch.nn.ModuleList):
         top_k_index: torch.Tensor,
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
+        if is_fx_tracing():
+            return self._forward_traceable(
+                hidden_states, top_k_index, top_k_weights
+            )
+
         final_hidden_states = torch.zeros_like(hidden_states)
 
         # Novice ids sit above the real experts. Group the whole id space so
@@ -656,6 +666,57 @@ class LinearExperts2D(torch.nn.ModuleList):
             novice_weighted_output = novice_weights @ self.novices
             final_hidden_states += novice_weighted_output.to(final_hidden_states.dtype)
 
+        return final_hidden_states
+
+    def _forward_traceable(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        """Expose every expert to the sequential FX tracer.
+
+        The eager path reads per-expert counts back to the host and iterates
+        them, which cannot be represented in an FX graph. Route through the
+        wrapped helpers instead: their meta branch returns empty segments, so
+        a fixed expert loop can trace each expert without data-dependent
+        control flow.
+        """
+        final_hidden_states = torch.zeros_like(hidden_states)
+        num_novices = 0 if self.novices is None else self.novices.shape[0]
+        grouped = group_expert_routes(
+            top_k_weights, top_k_index, self.num_experts + num_novices
+        )
+        calibrate_all = get_calibrate_all_experts_flag()
+        for expert_index in range(self.num_experts):
+            expert_tokens, expert_weights = select_expert_routes(
+                grouped, expert_index
+            )
+            expert = self[expert_index]
+            if calibrate_all:
+                expert_output = expert(hidden_states)[expert_tokens]
+            else:
+                expert_output = expert(hidden_states[expert_tokens])
+            weighted_output = expert_output * expert_weights
+            final_hidden_states = final_hidden_states.index_add_(
+                0, expert_tokens, weighted_output
+            )
+
+        if self.novices is not None:
+            novice_top_k_index = (top_k_index - self.num_experts).clamp_min(0)
+            novice_top_k_weights = torch.where(
+                top_k_index >= self.num_experts,
+                top_k_weights,
+                0,
+            ).to(self.novices.dtype)
+            novice_weights = self.novices.new_zeros(
+                top_k_index.shape[0], num_novices
+            )
+            novice_weights.scatter_add_(
+                1, novice_top_k_index, novice_top_k_weights
+            )
+            novice_weighted_output = novice_weights @ self.novices
+            final_hidden_states = final_hidden_states + novice_weighted_output
         return final_hidden_states
 
 

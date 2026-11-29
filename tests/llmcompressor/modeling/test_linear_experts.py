@@ -211,6 +211,14 @@ def _make_qwen_experts(num_experts: int = 5, top_k: int = 3, seed: int = 0):
     return experts
 
 
+def test_linear_experts_forward_is_fx_traceable():
+    experts = _make_qwen_experts(num_experts=3, top_k=2)
+
+    traced = torch.fx.symbolic_trace(experts)
+
+    assert any(node.op == "call_module" for node in traced.graph.nodes)
+
+
 @torch.no_grad()
 def test_linear_experts_forward_matches_where_accumulation():
     """index_add_ order matches the per-expert where scan, in both calib modes."""
