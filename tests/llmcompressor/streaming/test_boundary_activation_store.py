@@ -398,6 +398,45 @@ def test_routing_commit_reuses_source_aliases_without_snapshot_copy():
     assert store.tensor_bytes() == stored_carry.numel() * stored_carry.element_size()
 
 
+def test_owned_cpu_output_commit_adopts_storage_and_isolates_execution_reads():
+    budget = HostMemoryBudget(
+        safety_reserve_bytes=0,
+        system_available=lambda: 4096,
+        cgroup_available=lambda: None,
+    )
+    store = InMemoryBoundaryActivationStore(host_budget=budget)
+    store.put(0, 0, {"carry": torch.ones(4)})
+    output = torch.arange(12, dtype=torch.float32, requires_grad=True).reshape(3, 4)
+    store.commit_propagated_batch(
+        0, 1, 0, {"result": output, "alias": output},
+        consumed_names=(), take_ownership=True,
+    )
+    stored = store._boundaries[1][0]
+    assert stored["result"] is stored["alias"]
+    assert stored["result"].data_ptr() == output.data_ptr()
+    assert not stored["result"].requires_grad
+    assert not store.contains(0, 0)
+    isolated = store.get_for_execution(1, 0, {"result"})
+    isolated["result"].zero_()
+    torch.testing.assert_close(stored["result"], output.detach())
+    assert len(budget._reservations) == 1
+    store.delete(1)
+    assert not budget._reservations
+
+
+def test_failed_output_adoption_preserves_committed_boundaries():
+    store = InMemoryBoundaryActivationStore()
+    store.put(0, 0, {"source": torch.ones(2)})
+    store.put(1, 0, {"previous": torch.ones(1)})
+    with pytest.raises(ValueError, match="Only CPU"):
+        store.commit_propagated_batch(
+            0, 1, 0, {"bad": torch.empty(2, device="meta")},
+            consumed_names=(), take_ownership=True,
+        )
+    assert store.contains(0, 0)
+    assert set(store.get(1, 0)) == {"previous"}
+
+
 def test_selective_execution_expands_transitive_nested_aliases():
     store = InMemoryBoundaryActivationStore(deduplicate_tensors=True)
     first, second = torch.ones(3), torch.arange(3)

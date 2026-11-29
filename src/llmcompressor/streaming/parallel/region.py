@@ -17,7 +17,7 @@ from torch.fx.node import map_arg
 from torch.utils._pytree import tree_flatten, tree_map, tree_unflatten
 
 from llmcompressor.modifiers.utils.hooks import HooksMixin
-from llmcompressor.pipelines.sequential.helpers import Subgraph
+from llmcompressor.pipelines.sequential.helpers import Subgraph, get_node_roots
 from llmcompressor.utils.helpers import DisableQuantization
 
 from .._logging import streaming_logger
@@ -102,13 +102,13 @@ def _rows(args, kwargs):
     return int(count)
 
 
-def _move(value, device):
+def _move(value, device, *, copy=False):
     memo = {}
 
     def move(item):
         if isinstance(item, torch.Tensor):
             if id(item) not in memo:
-                memo[id(item)] = item.to(device=device)
+                memo[id(item)] = item.to(device=device, copy=copy)
             return memo[id(item)]
         return item
 
@@ -125,6 +125,144 @@ def _create_persistent_copy_streams(
         if device.type == "cuda":
             streams[device] = torch.cuda.Stream(device=device)
     return streams
+
+
+class _ExpertInputCache:
+    """Reuse admitted copies of immutable borrowed inputs, cloning each call."""
+
+    def __init__(self, *, max_bytes, device):
+        self.max_bytes = max_bytes
+        self.device = device
+        self.entries = {}
+        self.nbytes = 0
+        self.hits = 0
+
+    def key(self, entries):
+        if not self.max_bytes:
+            return None
+        leaves, spec = tree_flatten(entries)
+        try:
+            hash(spec)
+        except TypeError:
+            return None
+        identities = []
+        for leaf in leaves:
+            if isinstance(leaf, torch.Tensor):
+                if leaf.device.type != "cpu" or leaf.layout != torch.strided:
+                    return None
+                storage = leaf.untyped_storage()
+                identities.append(
+                    (
+                        storage.data_ptr(), storage.nbytes(), leaf.dtype,
+                        tuple(leaf.shape), tuple(leaf.stride()), leaf.storage_offset(),
+                    )
+                )
+            elif leaf is None or isinstance(
+                leaf, (bool, int, float, str, bytes, torch.dtype, torch.device)
+            ):
+                identities.append((type(leaf), leaf))
+            else:
+                return None
+        return spec, tuple(identities)
+
+    def get(self, key):
+        if key is None or key not in self.entries:
+            return None
+        self.hits += 1
+        _sources, value = self.entries[key]
+        return _move(value, self.device, copy=True)
+
+    def store(self, key, sources, value):
+        if key is not None:
+            size = _output_storage_bytes(value)
+            if self.nbytes + size <= self.max_bytes:
+                self.entries[key] = sources, value
+                self.nbytes += size
+                return _move(value, self.device, copy=True)
+        return value
+
+    def close(self):
+        self.entries.clear()
+        self.nbytes = 0
+
+
+class _ExpertOutputBatch:
+    """Bound device output retention and amortize host synchronization."""
+
+    def __init__(self, *, max_bytes, host_budget, owner, max_outputs=32):
+        self.max_bytes = max_bytes
+        self.host_budget = host_budget
+        self.owner = owner
+        self.max_outputs = max_outputs
+        self.pending = []
+        self.pending_bytes = 0
+        self.flushes = 0
+        self.seconds = 0.0
+
+    def append(self, value, consume):
+        size = _output_storage_bytes(value)
+        if self.pending and self.pending_bytes + size > self.max_bytes:
+            self.flush()
+        if size > self.max_bytes // 2 or self.max_bytes == 0:
+            started = perf_counter()
+            consume(_move(value, "cpu"))
+            self.seconds += perf_counter() - started
+            self.flushes += 1
+            return
+        self.pending.append((value, consume))
+        self.pending_bytes += size
+        if len(self.pending) >= self.max_outputs:
+            self.flush()
+
+    def flush(self):
+        if not self.pending:
+            return
+        started = perf_counter()
+        values = [value for value, _consume in self.pending]
+        device = next(
+            (
+                tensor.device
+                for tensor in _tensors(values)
+                if tensor.device.type != "cpu"
+            ),
+            None,
+        )
+        stream = (
+            torch.cuda.current_stream(device)
+            if device is not None and device.type == "cuda"
+            else None
+        )
+        transfer = None
+        try:
+            try:
+                transfer = transfer_tree_to_cpu(
+                    values,
+                    stream=stream,
+                    host_budget=self.host_budget,
+                    owner=self.owner,
+                )
+            except (HostMemoryError, torch.OutOfMemoryError):
+                copied = _move(values, "cpu")
+            else:
+                copied = transfer.wait()
+            for output, (_value, consume) in zip(copied, self.pending):
+                consume(output)
+        finally:
+            if transfer is not None:
+                transfer.close()
+            self.pending.clear()
+            self.pending_bytes = 0
+            self.seconds += perf_counter() - started
+            self.flushes += 1
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, _exc_value, _traceback):
+        if exc_type is None:
+            self.flush()
+        self.pending.clear()
+        self.pending_bytes = 0
 
 
 @dataclass
@@ -159,8 +297,17 @@ class ExpertRegionGraph:
     def build(cls, model, plan, subgraphs):
         graph, consumed = _join_subgraphs(subgraphs)
         calls = tuple(node for node in graph.nodes if node.op == "call_module")
-        if not calls or any(not plan.is_expert(str(node.target)) for node in calls):
+        if not calls or any(
+            not plan.is_expert(root)
+            for node in graph.nodes
+            for root in get_node_roots(node)
+        ):
             raise UnsupportedExpertRegion("region contains non-expert module execution")
+        if any(
+            node.op == "get_attr" and plan.is_expert(str(node.target))
+            for node in graph.nodes
+        ):
+            raise UnsupportedExpertRegion("region reads expert state outside its call")
         if len({str(node.target) for node in calls}) != len(calls):
             raise UnsupportedExpertRegion(
                 "an expert is called more than once per boundary"
@@ -792,6 +939,7 @@ def execute_expert_region(
     result_store = {}
     result_reservations = []
     result_lock = Lock()
+    combine_state = ExitStack()
     save_context = nullcontext() if async_save else Lock()
     all_modules = tuple(
         dict.fromkeys(
@@ -912,6 +1060,8 @@ def execute_expert_region(
         calibrating,
         prepared_inputs=None,
         phase_stats=None,
+        output_batch=None,
+        input_cache=None,
     ):
         pieces = []
         entries = []
@@ -931,15 +1081,26 @@ def execute_expert_region(
                 phase_stats["dispatches"] += 1
                 phase_stats["tokens"] += tokens
             pack_started = perf_counter()
+            input_key = input_cache.key(entries) if borrow_inputs else None
+            cached_inputs = input_cache.get(input_key)
             with host_budget.reserve(
-                f"{label} expert dispatch {name}", _tensor_bytes(entries)
+                f"{label} expert dispatch {name}",
+                _tensor_bytes(entries) if cached_inputs is None else 0,
             ) as gathered:
-                combined = _concatenate(entries)
-                gathered.commit(_tensor_bytes(combined))
+                combined = (
+                    _concatenate(entries) if cached_inputs is None else None
+                )
+                if combined is not None:
+                    gathered.commit(_tensor_bytes(combined))
                 if phase_stats is not None:
                     phase_stats["pack_s"] += perf_counter() - pack_started
                 input_move_started = perf_counter()
-                args, kwargs = _move(combined, device)
+                if cached_inputs is None:
+                    args, kwargs = input_cache.store(
+                        input_key, entries, _move(combined, device)
+                    )
+                else:
+                    args, kwargs = cached_inputs
                 if phase_stats is not None:
                     phase_stats["input_move_s"] += perf_counter() - input_move_started
                 del combined
@@ -963,18 +1124,18 @@ def execute_expert_region(
                         )
                     with result_lock:
                         result_reservations.append(reservation)
-                    output_move_started = perf_counter()
-                    copied = _move(result, "cpu")
-                    if phase_stats is not None:
-                        phase_stats["output_move_s"] += (
-                            perf_counter() - output_move_started
-                        )
+                    output_lengths = tuple(lengths)
+                    output_segments = tuple(segments)
+
+                    def consume(copied):
+                        split_started = perf_counter()
+                        outputs = _split_result(copied, output_lengths)
+                        pieces.extend(zip(output_segments, outputs))
+                        if phase_stats is not None:
+                            phase_stats["split_s"] += perf_counter() - split_started
+
+                    output_batch.append(result, consume)
                     reservation.commit(size)
-                    split_started = perf_counter()
-                    outputs = _split_result(copied, lengths)
-                    if phase_stats is not None:
-                        phase_stats["split_s"] += perf_counter() - split_started
-                    pieces.extend(zip(segments, outputs))
                 del args, kwargs, result
             entries, lengths, segments = [], [], []
             samples = tokens = 0
@@ -1065,7 +1226,8 @@ def execute_expert_region(
             if phase_stats is not None:
                 phase_stats["loop_s"] += perf_counter() - loop_started
             submit()
-        if capture:
+
+        def publish():
             by_batch = {}
             for (batch, offset), output in pieces:
                 by_batch.setdefault(batch, []).append((offset, output))
@@ -1084,6 +1246,8 @@ def execute_expert_region(
                     output = ordered[0]
                 with result_lock:
                     result_store[batch, name] = output
+
+        return publish if capture else None
 
     def input_groups(names):
         if not boundaries.routing_inputs_are_borrowed or not graph.route_nodes:
@@ -1276,36 +1440,87 @@ def execute_expert_region(
                     }
                     reported = started
                     done = 0
-                    for names, size in input_groups(window.expert_names):
-                        with prepare_group_inputs(names, size, device) as inputs:
-                            for name in names:
-                                with DisableQuantization(
-                                    adapter.model.get_submodule(name)
-                                ):
-                                    expert_started = perf_counter()
-                                    forward_expert(
-                                        name,
-                                        window.max_dispatch_tokens,
-                                        capture=propagate and (
-                                            phase == "propagation"
-                                            or reuse_calibration_outputs
-                                        ),
-                                        calibrating=phase == "calibration",
-                                        prepared_inputs=inputs,
-                                        phase_stats=phase_stats,
+                    capture = propagate and (
+                        phase == "propagation" or reuse_calibration_outputs
+                    )
+                    with ExitStack() as output_stack:
+                        input_cap = 0
+                        if borrowed_experts and device.type == "cuda":
+                            usable = device_budget.usable_bytes(device)
+                            if usable:
+                                input_cap = min(2 * 2**30, usable // 8)
+                                try:
+                                    output_stack.enter_context(
+                                        device_budget.reserve(
+                                            f"{label} {device} expert input cache",
+                                            input_cap,
+                                            device=device,
+                                        )
                                     )
-                                    phase_stats["expert_s"] += (
-                                        perf_counter() - expert_started
+                                except DeviceMemoryError:
+                                    input_cap = 0
+                        input_cache = _ExpertInputCache(
+                            max_bytes=input_cap, device=device
+                        )
+                        output_stack.callback(input_cache.close)
+                        output_cap = 0
+                        if capture and device.type == "cuda":
+                            usable = device_budget.usable_bytes(device)
+                            if usable:
+                                output_cap = min(512 * 2**20, usable // 8)
+                                try:
+                                    output_stack.enter_context(
+                                        device_budget.reserve(
+                                            f"{label} {device} expert output staging",
+                                            output_cap,
+                                            device=device,
+                                        )
                                     )
-                                done += 1
-                        if perf_counter() - reported >= 30:
-                            streaming_logger.info(
-                                f"{label} | EP window {phase} | "
-                                f"rank={window.owner_rank} | "
-                                f"window={window.window_index} | "
-                                f"experts={done}/{len(window.expert_names)}"
+                                except DeviceMemoryError:
+                                    output_cap = 0
+                        output_batch = output_stack.enter_context(
+                            _ExpertOutputBatch(
+                                max_bytes=output_cap,
+                                host_budget=host_budget,
+                                owner=f"{label} {device} expert output staging",
                             )
-                            reported = perf_counter()
+                        )
+                        publications = []
+                        for names, size in input_groups(window.expert_names):
+                            with prepare_group_inputs(names, size, device) as inputs:
+                                for name in names:
+                                    with DisableQuantization(
+                                        adapter.model.get_submodule(name)
+                                    ):
+                                        expert_started = perf_counter()
+                                        publication = forward_expert(
+                                            name,
+                                            window.max_dispatch_tokens,
+                                            capture=capture,
+                                            calibrating=phase == "calibration",
+                                            prepared_inputs=inputs,
+                                            phase_stats=phase_stats,
+                                            output_batch=output_batch,
+                                            input_cache=input_cache,
+                                        )
+                                        if publication is not None:
+                                            publications.append(publication)
+                                        phase_stats["expert_s"] += (
+                                            perf_counter() - expert_started
+                                        )
+                                    done += 1
+                            if perf_counter() - reported >= 30:
+                                streaming_logger.info(
+                                    f"{label} | EP window {phase} | "
+                                    f"rank={window.owner_rank} | "
+                                    f"window={window.window_index} | "
+                                    f"experts={done}/{len(window.expert_names)}"
+                                )
+                                reported = perf_counter()
+                        output_batch.flush()
+                        for publish in publications:
+                            publish()
+                        phase_stats["output_move_s"] = output_batch.seconds
                     streaming_logger.info(
                         f"{label} | EP window {phase} dispatch timing | "
                         f"rank={window.owner_rank} | window={window.window_index} | "
@@ -1321,8 +1536,11 @@ def execute_expert_region(
                         f"slice_s={phase_stats['slice_s']:.2f} | "
                         f"pack_s={phase_stats['pack_s']:.2f} | "
                         f"input_move_s={phase_stats['input_move_s']:.2f} | "
+                        f"input_cache_hits={input_cache.hits} | "
                         f"forward_s={phase_stats['forward_s']:.2f} | "
                         f"output_move_s={phase_stats['output_move_s']:.2f} | "
+                        f"output_flushes={output_batch.flushes} | "
+                        f"output_flush_s={output_batch.seconds:.2f} | "
                         f"output_reserve_s={phase_stats['output_reserve_s']:.2f} | "
                         f"split_s={phase_stats['split_s']:.2f}"
                     )
@@ -1458,7 +1676,32 @@ def execute_expert_region(
                 sum(reservation.committed_bytes for reservation in result_reservations)
             )
 
-        if all(node.op in {"placeholder", "output"} for node in combine.graph.nodes):
+        passthrough = all(
+            node.op in {"placeholder", "get_attr", "output"}
+            for node in combine.graph.nodes
+        )
+        primary = parallel.devices[0]
+        combine_plan = weight_session.plan(combine)
+        if combine_plan.targets:
+            if not passthrough:
+                combine_state.enter_context(
+                    device_budget.reserve(
+                        f"{label} combine weights",
+                        weight_session.estimate_materialized_bytes(
+                            combine_plan, dtype=target_dtype
+                        ),
+                        device=primary,
+                    )
+                )
+            combine_state.enter_context(
+                weight_session.loaded_plan(
+                    combine_plan,
+                    device="cpu" if passthrough else primary,
+                    dtype=target_dtype,
+                )
+            )
+
+        if passthrough:
             output_node = combine.graph.find_nodes(op="output")[0]
             live_outputs = _select_destination_output(
                 output_node.args[0], destination_input_names
@@ -1466,8 +1709,18 @@ def execute_expert_region(
             live_inputs = set()
             map_arg(live_outputs, live_inputs.add)
             source_inputs = (
-                {str(node.target) for node in live_inputs} - call_names.keys()
+                {
+                    str(node.target) for node in live_inputs
+                    if node.op == "placeholder"
+                } - call_names.keys()
             )
+            attributes = {}
+            for node in live_inputs:
+                if node.op == "get_attr":
+                    value = adapter.model
+                    for component in str(node.target).split("."):
+                        value = getattr(value, component)
+                    attributes[node] = value
             host_bytes = 0
             commit_seconds = 0.0
             for batch in batches:
@@ -1476,14 +1729,14 @@ def execute_expert_region(
                     if source_inputs
                     else {}
                 )
-                projected = {
-                    node: (
-                        result_store[batch, call_names[node.target]]
-                        if node.target in call_names
-                        else source[node.target]
-                    )
-                    for node in live_inputs
-                }
+                projected = attributes.copy()
+                for node in live_inputs:
+                    if node.op == "get_attr":
+                        continue
+                    if node.target in call_names:
+                        projected[node] = result_store[batch, call_names[node.target]]
+                    else:
+                        projected[node] = source[node.target]
                 output = map_arg(live_outputs, projected.__getitem__)
                 host_bytes += _tensor_bytes(output)
                 commit_started = perf_counter()
@@ -1494,6 +1747,7 @@ def execute_expert_region(
                     output,
                     consumed_names=graph.consumed,
                     reuse_source_aliases=True,
+                    take_ownership=True,
                 )
                 commit_seconds += perf_counter() - commit_started
                 for name in result_names.values():
@@ -1512,7 +1766,6 @@ def execute_expert_region(
                 "windows": [window.to_dict() for window in windows],
             }
 
-        primary = parallel.devices[0]
         copy_stream = (
             torch.cuda.Stream(device=primary) if primary.type == "cuda" else None
         )
@@ -1720,6 +1973,7 @@ def execute_expert_region(
                 transfer, _elapsed = item
                 transfer.close()
     finally:
+        combine_state.close()
         borrowed_boundaries.clear()
         with prepared_windows_lock:
             leftovers = tuple(prepared_windows.values())

@@ -17,7 +17,11 @@ from llmcompressor.modeling.moe.routing import group_expert_routes, select_exper
 from llmcompressor.modifiers.gptq import GPTQModifier
 from llmcompressor.modifiers.quantization import QuantizationModifier
 from llmcompressor.modifiers.utils.hooks import HooksMixin
-from llmcompressor.pipelines.sequential.helpers import Subgraph, partition_graph
+from llmcompressor.pipelines.sequential.helpers import (
+    INVOKED_SUBMODULES_META_KEY,
+    Subgraph,
+    partition_graph,
+)
 from llmcompressor.pipelines.sequential.plan import SequentialExecutionPlan
 from llmcompressor.recipe import Recipe
 from llmcompressor.streaming.activations import (
@@ -49,6 +53,8 @@ from llmcompressor.streaming.parallel.region import (
     ExpertRegionGraph,
     UnsupportedExpertRegion,
     _admit_runtime_window,
+    _ExpertInputCache,
+    _ExpertOutputBatch,
     _output_storage_bytes,
     _select_destination_output,
     coalesce_expert_regions,
@@ -56,7 +62,10 @@ from llmcompressor.streaming.parallel.region import (
     profile_expert_region,
 )
 from llmcompressor.streaming.parallel.route_cache import ExpertRouteCache
-from llmcompressor.streaming.pipeline import run_subgraph_streaming_pipeline
+from llmcompressor.streaming.pipeline import (
+    _build_expert_region_for_group,
+    run_subgraph_streaming_pipeline,
+)
 from llmcompressor.streaming.tracing import (
     TracedBoundaryAdapter,
     _split_target_subgraph,
@@ -125,6 +134,111 @@ def values():
     ]
 
 
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda:0",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="CUDA required"
+            ),
+        ),
+    ],
+)
+def test_expert_input_cache_preserves_views_aliases_and_call_isolation(device):
+    cache = _ExpertInputCache(max_bytes=128, device=torch.device(device))
+    source = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    entries = [((source[:2], source[:2]), {})]
+    key = cache.key(entries)
+    shared = source[:2].to(device, copy=True)
+    first = cache.store(key, entries, ((shared, shared), {}))
+    assert first[0][0] is first[0][1]
+    first[0][0].add_(10)
+    equivalent = [((source[:2], source[:2]), {})]
+    second = cache.get(cache.key(equivalent))
+    assert second[0][0] is second[0][1]
+    torch.testing.assert_close(second[0][0], source[:2].to(device))
+    assert cache.key([((source[1:], source[1:]), {})]) != key
+    assert cache.key([((source[:2], source[:2]), {"flag": True})]) != key
+    assert cache.hits == 1
+    assert cache.nbytes == shared.untyped_storage().nbytes()
+    cache.close()
+    assert not cache.entries
+    assert cache.nbytes == 0
+
+
+def test_expert_input_cache_does_not_retain_oversized_inputs():
+    cache = _ExpertInputCache(max_bytes=1, device=torch.device("cpu"))
+    entries = [((torch.ones(4),), {})]
+    value = ((torch.ones(4),), {})
+    assert cache.store(cache.key(entries), entries, value) is value
+    assert cache.get(cache.key(entries)) is None
+    assert not cache.entries
+    assert cache.nbytes == 0
+
+
+@pytest.mark.parametrize(
+    "max_bytes,max_outputs,expected_flushes",
+    [(128, 2, 3), (64, 32, 3), (48, 32, 5), (0, 32, 5)],
+)
+def test_expert_output_batches_bound_retention(
+    max_bytes, max_outputs, expected_flushes
+):
+    received = []
+    host = HostMemoryBudget(
+        system_available=lambda: 2**20, cgroup_available=lambda: None
+    )
+    with _ExpertOutputBatch(
+        max_bytes=max_bytes,
+        max_outputs=max_outputs,
+        host_budget=host,
+        owner="test",
+    ) as outputs:
+        for index in range(5):
+            outputs.append(torch.full((4,), index), received.append)
+            assert outputs.pending_bytes <= max_bytes
+            assert len(outputs.pending) < max_outputs
+    assert outputs.flushes == expected_flushes
+    assert not outputs.pending
+    assert not host._reservations
+    for index, output in enumerate(received):
+        torch.testing.assert_close(output, torch.full((4,), index))
+
+
+def test_expert_output_batch_discards_failed_phase():
+    received = []
+    with pytest.raises(RuntimeError, match="forward failed"):
+        with _ExpertOutputBatch(
+            max_bytes=1024, host_budget=None, owner="test"
+        ) as outputs:
+            outputs.append(torch.ones(4), received.append)
+            raise RuntimeError("forward failed")
+    assert not received
+    assert not outputs.pending
+    assert outputs.pending_bytes == 0
+
+
+def test_expert_output_batch_falls_back_when_host_staging_is_rejected(monkeypatch):
+    import llmcompressor.streaming.parallel.region as region
+
+    def reject_staging(*args, **kwargs):
+        raise HostMemoryError("staging unavailable")
+
+    monkeypatch.setattr(region, "transfer_tree_to_cpu", reject_staging)
+    received = []
+    expected = [torch.randn(4), torch.randn(4)]
+    with _ExpertOutputBatch(
+        max_bytes=1024, host_budget=None, owner="test"
+    ) as outputs:
+        for value in expected:
+            outputs.append(value, received.append)
+
+    assert outputs.flushes == 1
+    assert not outputs.pending
+    for output, value in zip(received, expected):
+        torch.testing.assert_close(output, value)
+
 def grouped_values():
     for batch in values():
         indices = batch["indices"]
@@ -166,6 +280,17 @@ def make_plan(model):
         tuple(f"experts.{index}" for index in range(4)),
         ("cpu:0", "cpu:1"),
     )
+
+
+def test_region_rejects_expert_state_read_after_window_unload():
+    model = MoE()
+    routed = subgraph()
+    output = routed.graph.find_nodes(op="output")[0]
+    with routed.graph.inserting_before(output):
+        weight = routed.graph.get_attr("experts.0.up.weight")
+    output.args = ({**output.args[0], "weight": weight},)
+    with pytest.raises(UnsupportedExpertRegion, match="expert state outside its call"):
+        ExpertRegionGraph.build(model, make_plan(model), (routed,))
 
 
 @pytest.fixture
@@ -465,6 +590,14 @@ def reference_quantization(
         pytest.param(
             2, 2**20, None, "pre-routed-passthrough", None, id="cpu-only-combine"
         ),
+        pytest.param(
+            2, 2**20, None, "combine-parameter", None,
+            id="checkpoint-parameter-in-combine",
+        ),
+        pytest.param(
+            2, 2**20, None, "pre-routed-parameter", None,
+            id="cpu-passthrough-with-checkpoint-parameter",
+        ),
     ],
 )
 @pytest.mark.parametrize("kind", ["gptq", "rtn", "imatrix-rtn"])
@@ -481,16 +614,30 @@ def test_region_matches_serial_quantization_statistics_weights_and_propagation(
     reuse_calibration_outputs,
 ):
     torch.manual_seed(19)
-    source = MoE().eval()
+    def make_model():
+        model = MoE()
+        if routing.endswith("parameter"):
+            model.register_parameter(
+                "combine_bias", nn.Parameter(torch.arange(4, dtype=torch.float32))
+            )
+        return model
+
+    source = make_model().eval()
     grouped = routing != "where"
     batches = list(grouped_values()) if grouped else values()
     routed = subgraph(group_expert_routes if grouped else None)
+    if routing.endswith("parameter"):
+        output_node = routed.graph.find_nodes(op="output")[0]
+        with routed.graph.inserting_before(output_node):
+            bias = routed.graph.get_attr("combine_bias")
+        output_node.args = ({**output_node.args[0], "bias": bias},)
     expected_statistics, expected_tensors, expected_outputs = reference_quantization(
         deepcopy(source), deepcopy(batches), routed, kind, reuse_calibration_outputs
     )
+    expected_tensors.pop("combine_bias", None)
     save_file(source.state_dict(), tmp_path / "model.safetensors")
     (tmp_path / "config.json").write_text("{}")
-    model = build_meta_model(MoE).eval()
+    model = build_meta_model(make_model).eval()
     plan = make_plan(model)
     graph = ExpertRegionGraph.build(model, plan, (routed,))
     suffix = None
@@ -500,15 +647,19 @@ def test_region_matches_serial_quantization_statistics_weights_and_propagation(
         remaining_nodes = [
             node for node in graph.graph.nodes if node not in input_nodes
         ]
-        if routing == "pre-routed-passthrough":
+        if routing in {"pre-routed-passthrough", "pre-routed-parameter"}:
             import llmcompressor.streaming.parallel.region as region
 
+            expert_nodes = [
+                node for node in remaining_nodes
+                if node in graph.calls or node.op == "get_attr"
+            ]
             prefix, experts, suffix = partition_graph(
                 model,
                 [
                     prefix_nodes,
-                    list(graph.calls),
-                    [node for node in remaining_nodes if node not in graph.calls],
+                    expert_nodes,
+                    [node for node in remaining_nodes if node not in expert_nodes],
                 ],
             )
             with experts.graph.inserting_before(next(iter(experts.graph.nodes))):
@@ -687,12 +838,15 @@ def test_region_matches_serial_quantization_statistics_weights_and_propagation(
         if kind == "gptq" and memory_bytes == 5000:
             assert len(result["windows"]) >= 4
         if memory_bytes == 10_000:
-            assert len(result["windows"]) == 2
-            assert set(saved_windows) == {(0, 0), (1, 0)}
-            assert len(update_groups) == 2
-            assert sorted(len(modules) for _owner, modules in update_groups) == (
-                [3, 6] if kind == "gptq" else [6, 6]
-            )
+            assert {window["owner_rank"] for window in result["windows"]} == {0, 1}
+            assert len(update_groups) == len(result["windows"])
+            updated = [
+                module for _owner, modules in update_groups for module in modules
+            ]
+            assert len(updated) == len(set(updated))
+            assert set(updated) == {
+                module for expert in model.experts for module in expert.modules()
+            }
         if runtime_memory_bytes is not None:
             assert any(
                 window.max_dispatch_tokens < planned_windows[key].max_dispatch_tokens
@@ -728,6 +882,8 @@ def test_region_matches_serial_quantization_statistics_weights_and_propagation(
             propagated = suffix.forward(
                 model, **{name: propagated[name] for name in suffix.input_names}
             )
+        if routing.endswith("parameter"):
+            torch.testing.assert_close(propagated["bias"], source.combine_bias)
         torch.testing.assert_close(propagated["result"], expected)
     if token_budget == 4:
         assert dispatches == (
@@ -745,6 +901,51 @@ class PipelineMoE(MoE):
             self.post_skip = nn.Linear(4, 4, bias=False)
         if pre:
             self.pre = nn.Linear(4, 4, bias=False)
+
+
+@pytest.mark.parametrize("invoked_persistent", [False, True])
+def test_region_eligibility_checks_persistent_execution(tmp_path, invoked_persistent):
+    model = build_meta_model(lambda: PipelineMoE()).eval()
+    checkpoint = tmp_path / "model.safetensors"
+    save_file(PipelineMoE().state_dict(), checkpoint)
+    expert_targets = tuple(f"experts.{index}" for index in range(4))
+    routed = subgraph()
+    if invoked_persistent:
+        node = next(node for node in routed.graph.nodes if node.op == "call_function")
+        node.meta[INVOKED_SUBMODULES_META_KEY] = ["post"]
+    target_subgraphs = tuple(_split_target_subgraph(model, routed, expert_targets))
+    adapter = TracedBoundaryAdapter(
+        model=model,
+        plan=SequentialExecutionPlan(
+            subgraphs=target_subgraphs,
+            target_names=expert_targets,
+            target_subgraph_indices=tuple(range(4)),
+        ),
+        loader=TargetWeightLoader(model, SafetensorsWeightSource(checkpoint)),
+        weight_session=SubgraphWeightSession(
+            model, SafetensorsWeightSource(checkpoint)
+        ),
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        _target_subgraphs=target_subgraphs,
+        persistent_modules=("post",),
+    )
+    parallel = ExpertParallelPlan.from_model(
+        model, expert_targets, ("cpu:0", "cpu:1")
+    )
+
+    region = _build_expert_region_for_group(
+        adapter,
+        SimpleNamespace(supports_independent_expert_windows=True),
+        parallel,
+        tuple(range(4)),
+    )
+
+    if invoked_persistent:
+        assert region is None
+    else:
+        assert region is not None
+        assert region.expert_names == expert_targets
 
 
 @pytest.mark.parametrize(

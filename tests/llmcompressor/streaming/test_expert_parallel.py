@@ -100,6 +100,7 @@ def _graph(model, *, mutation=True):
 
 
 def _mutate_kwargs(value, **kwargs):
+    assert "seen" not in kwargs["options"]
     kwargs["options"]["seen"] = True
     return value
 
@@ -125,10 +126,36 @@ def test_forward_many_copies_fx_kwargs_before_calling_functions():
     with ExpertParallelExecutor(model, plan) as executor:
         result = executor.forward_many(
             [subgraph],
-            [{"hidden": torch.randn(2, 4)}],
+            [{"hidden": torch.randn(2, 4)} for _index in range(2)],
         )
+        executor.forward_many([subgraph], [{"hidden": torch.randn(2, 4)}])
 
     assert result[0]["result"].shape == (2, 4)
+    assert "seen" not in mutated.kwargs["options"]
+
+
+def test_forward_many_preserves_runtime_container_identity():
+    model = _MoE(count=1)
+    graph = Graph()
+    payload = graph.placeholder("payload")
+    graph.output({"payload": payload})
+    subgraph = Subgraph(graph, input_names={"payload"}, consumed_names=set())
+    plan = ExpertParallelPlan.from_model(
+        model, ("experts.0",), ["cpu:0", "cpu:1"]
+    )
+    payloads = [
+        {"mask": torch.ones(2, 4), "cache": [object()]},
+        {"mask": torch.zeros(2, 4), "cache": [object()]},
+    ]
+
+    with ExpertParallelExecutor(model, plan) as executor:
+        results = executor.forward_many(
+            [subgraph], [{"payload": payload} for payload in payloads]
+        )
+
+    for result, payload in zip(results, payloads):
+        assert result["payload"] is payload
+        assert result["payload"]["cache"] is payload["cache"]
 
 
 @pytest.mark.parametrize("slots", [2, 4, 8])

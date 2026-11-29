@@ -680,6 +680,51 @@ partitions of that aggregate. Device transfers follow the owner windows and
 their admission budgets. If host capacity cannot cover current-group headroom
 and the next aggregate, the pipeline prepares weights at the next group boundary.
 
+Persistent runtime modules outside the traced partitions do not disable CPU
+weight prefetch or independent routed regions. Region eligibility follows the
+operations in that region. After the owner windows finish, the combine graph
+loads its own checkpoint dependencies. A combine containing only placeholders,
+attribute reads, and outputs stays on CPU, including direct parameters forwarded
+to a later partition, such as a recurrent attention bias. Other combine graphs
+load their dependencies on the primary device under a separate device
+reservation. The parameters remain loaded until the combined outputs have
+reached the CPU boundary store.
+
+When independent experts share immutable inputs borrowed from the in-memory
+boundary store, each owner can cache their packed device copies. Cache keys
+include tensor storage, offsets, shapes, strides, and argument structure. Each
+expert receives fresh device clones that preserve repeated tensor references,
+so an expert's input mutations cannot affect another expert or the cache.
+The cache has a separate device reservation of up to 2 GiB, capped at one
+eighth of the owner's remaining budget. Inputs that exceed that capacity use
+the ordinary packing and transfer path. Disk-backed routing inputs do not use
+this cache.
+
+Routed owners batch expert outputs before copying them to pinned CPU storage.
+Each owner retains at most 32 dispatch outputs and reserves up to 512 MiB of
+additional device storage, capped at one eighth of its remaining device budget.
+The copy synchronizes once per batch before splitting results back into their
+original samples. A full batch flushes before the next output is retained.
+Outputs too large to fit twice in the admitted capacity and owners without
+staging headroom use direct synchronous copies, avoiding a pinned allocation
+that cannot amortize multiple outputs. Host staging requires its own admission,
+and a failed phase discards unpublished outputs. Dispatch logs report
+`output_flushes` and `output_flush_s` alongside the existing per-expert timings;
+the final flush is included in the window's phase time.
+
+For a CPU passthrough combine, completed output storage is transferred to the
+in-memory boundary store with `take_ownership=True`. The producer must stop
+mutating that storage, including any views, after commit succeeds. The store
+detaches the tensors and preserves their aliases without another full snapshot
+copy; execution reads continue to return isolated tensors. Ordinary commits
+retain their copy semantics, and disk-backed stores still serialize outputs.
+
+The ordinary EP FX executor resolves graph argument containers in one pass.
+Literal dictionaries and lists are recreated for each call so wrapped functions
+can mutate their options. Runtime values referenced by FX nodes retain their
+identity, including dictionaries produced by mask construction. Node resolution
+does not recursively copy containers already produced by preceding operations.
+
 Layerwise quantization reuses a weak module-name index and matches the current
 resident working set, retaining fully qualified names, scheme priority, and
 ignore rules. KV-cache recipes keep the full-model initialization path. Observer

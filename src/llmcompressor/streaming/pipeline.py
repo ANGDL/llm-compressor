@@ -796,6 +796,34 @@ def _target_group_input_names(subgraphs: Sequence[Subgraph]) -> set[str]:
     return required
 
 
+def _build_expert_region_for_group(
+    adapter: TracedBoundaryAdapter,
+    window_adapter,
+    expert_parallel: ExpertParallelPlan,
+    target_indices: Sequence[int],
+):
+    """Build a routed region when the group itself is expert-only.
+
+    Persistent modules are loaded by the ordinary target executor. They do not
+    make an independent expert region unsafe when they are outside the target
+    subgraphs, so region eligibility must be decided from the group's graph.
+    """
+
+    if not getattr(window_adapter, "supports_independent_expert_windows", False):
+        return None
+    subgraphs = tuple(
+        adapter.target_subgraphs[target_index] for target_index in target_indices
+    )
+    try:
+        return ExpertRegionGraph.build(
+            adapter.model,
+            expert_parallel,
+            subgraphs,
+        )
+    except UnsupportedExpertRegion:
+        return None
+
+
 def _forward_target_group(
     adapter: TracedBoundaryAdapter,
     target_indices: Sequence[int],
@@ -1458,18 +1486,13 @@ def _run_subgraph_streaming_pipeline(
                 max_pending=len(expert_parallel.devices) if expert_parallel else 1,
             )
             direct_writer = async_direct_writer
-        ep_prefetch = (
-            expert_parallel is not None
-            and not checkpoint_progress
-            and not adapter.persistent_modules
-        )
+        ep_prefetch = expert_parallel is not None and not checkpoint_progress
         prefetcher = (
             SubgraphPrefetcher(
                 adapter.weight_session,
                 device=device if _async_h2d_enabled() else None,
             )
             if (expert_parallel is None or ep_prefetch)
-            and not adapter.persistent_modules
             else None
         )
         streaming_logger.info(
@@ -1535,23 +1558,12 @@ def _run_subgraph_streaming_pipeline(
 
             @lru_cache(maxsize=2)
             def region_for_group(index):
-                if adapter.persistent_modules:
-                    return None
-                if not getattr(
-                    window_adapter, "supports_independent_expert_windows", False
-                ):
-                    return None
-                try:
-                    return ExpertRegionGraph.build(
-                        adapter.model,
-                        expert_parallel,
-                        tuple(
-                            adapter.target_subgraphs[target]
-                            for target in target_groups[index]
-                        ),
-                    )
-                except UnsupportedExpertRegion:
-                    return None
+                return _build_expert_region_for_group(
+                    adapter,
+                    window_adapter,
+                    expert_parallel,
+                    target_groups[index],
+                )
 
             def submit_ep_prefetch(index, plan, headroom_bytes):
                 nonlocal prefetch_pending

@@ -290,10 +290,16 @@ class BoundaryActivationStore(ABC):
         *,
         consumed_names: Collection[str] | None = None,
         reuse_source_aliases: bool = False,
+        take_ownership: bool = False,
     ) -> None:
-        """Commit a CPU destination before consuming its matching source batch."""
+        """Commit a CPU destination before consuming its matching source batch.
 
-        del reuse_source_aliases
+        With ``take_ownership``, callers relinquish the output tensor storage,
+        including all views, after a successful commit. Stores may adopt those
+        CPU tensors instead of copying them. Execution reads still isolate them.
+        """
+
+        del reuse_source_aliases, take_ownership
         if source_boundary == destination_boundary:
             raise ValueError("Propagation boundaries must be distinct")
         if consumed_names is not None:
@@ -348,6 +354,7 @@ class InMemoryBoundaryActivationStore(BoundaryActivationStore):
         value: Any,
         carried: Mapping[str, Any] | None = None,
         reused: Collection[torch.Tensor] | None = None,
+        take_ownership: bool = False,
     ) -> None:
         _check_index(boundary, "boundary")
         _check_index(batch, "batch")
@@ -361,6 +368,16 @@ class InMemoryBoundaryActivationStore(BoundaryActivationStore):
             else None
         )
         try:
+            identities = (
+                {id(tensor): tensor for tensor in reused}
+                if reused is not None else {}
+            )
+            if take_ownership:
+                for tensor in _tensors(value):
+                    if tensor.device.type != "cpu":
+                        raise ValueError("Only CPU output tensors can be adopted")
+                    if id(tensor) not in identities:
+                        identities[id(tensor)] = tensor.detach()
             candidates = {} if self.deduplicate_tensors else None
             if candidates is not None and carried is not None:
                 seen = set()
@@ -374,11 +391,7 @@ class InMemoryBoundaryActivationStore(BoundaryActivationStore):
                 self.storage_device,
                 memo={},
                 content_candidates=candidates,
-                identity_candidates=(
-                    {id(tensor): tensor for tensor in reused}
-                    if reused is not None
-                    else None
-                ),
+                identity_candidates=identities or None,
             )
             if carried is not None:
                 snapshot = {**carried, **snapshot}
@@ -482,6 +495,7 @@ class InMemoryBoundaryActivationStore(BoundaryActivationStore):
         *,
         consumed_names: Collection[str] | None = None,
         reuse_source_aliases: bool = False,
+        take_ownership: bool = False,
     ) -> None:
         if consumed_names is None:
             return super().commit_propagated_batch(
@@ -490,6 +504,7 @@ class InMemoryBoundaryActivationStore(BoundaryActivationStore):
                 batch,
                 value,
                 reuse_source_aliases=reuse_source_aliases,
+                take_ownership=take_ownership,
             )
         if source_boundary == destination_boundary:
             raise ValueError("Propagation boundaries must be distinct")
@@ -506,7 +521,10 @@ class InMemoryBoundaryActivationStore(BoundaryActivationStore):
             if name not in consumed_names and name not in value
         }
         reused = tuple(_tensors(source)) if reuse_source_aliases else None
-        self._put(destination_boundary, batch, value, carried, reused=reused)
+        self._put(
+            destination_boundary, batch, value, carried,
+            reused=reused, take_ownership=take_ownership,
+        )
         self._delete_batch(source_boundary, batch)
 
     def batch_indices(self, boundary: int) -> tuple[int, ...]:

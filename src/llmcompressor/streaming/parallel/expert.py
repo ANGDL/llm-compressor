@@ -37,13 +37,24 @@ from .telemetry import EPPhaseLogger
 from .topology import EPTopology
 
 
-def _thaw_fx_value(value):
+def _resolve_fx_value(value, environment):
+    if isinstance(value, Node):
+        return environment[value]
     if isinstance(value, Mapping):
-        return {key: _thaw_fx_value(item) for key, item in value.items()}
+        return {
+            key: _resolve_fx_value(item, environment) for key, item in value.items()
+        }
     if isinstance(value, tuple):
-        return tuple(_thaw_fx_value(item) for item in value)
+        items = tuple(_resolve_fx_value(item, environment) for item in value)
+        return type(value)(*items) if hasattr(value, "_fields") else items
     if isinstance(value, list):
-        return [_thaw_fx_value(item) for item in value]
+        return [_resolve_fx_value(item, environment) for item in value]
+    if isinstance(value, slice):
+        return slice(
+            _resolve_fx_value(value.start, environment),
+            _resolve_fx_value(value.stop, environment),
+            _resolve_fx_value(value.step, environment),
+        )
     return value
 
 
@@ -1217,12 +1228,10 @@ class ExpertParallelExecutor:
                 ready_started_at = perf_counter() if telemetry is not None else 0
                 while ready:
                     index, node = ready.popleft()
-                    args, kwargs = map_arg(
+                    args, kwargs = _resolve_fx_value(
                         (node.args, node.kwargs),
-                        node_values[index].__getitem__,
+                        node_values[index],
                     )
-                    args = _thaw_fx_value(args)
-                    kwargs = _thaw_fx_value(kwargs)
                     if node.op == "placeholder":
                         finish(index, node, values[index][str(node.target)])
                     elif node.op == "get_attr":
