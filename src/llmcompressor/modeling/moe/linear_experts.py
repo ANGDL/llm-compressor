@@ -286,8 +286,9 @@ def _group_tokens_by_expert(
     # min and max expert id back to the host to size its output, even with
     # minlength set, so it would sync before this count read.
     counts = torch.zeros(num_experts, dtype=torch.long, device=expert_ids.device)
-    if expert_ids.numel() > 0:
-        counts.scatter_add_(0, expert_ids, torch.ones_like(expert_ids))
+    # ``scatter_add_`` accepts an empty index. Keep this branch-free so the
+    # expert forward remains traceable when expert_ids is a symbolic proxy.
+    counts.scatter_add_(0, expert_ids, torch.ones_like(expert_ids))
     return token_indices, top_k_pos, counts.tolist()
 
 
