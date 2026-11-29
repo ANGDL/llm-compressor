@@ -242,24 +242,27 @@ class _ExpertOutputBatch:
             return True
         return self._reserve_capacity(required)
 
+    def _copy_direct(self, value, consume):
+        started = perf_counter()
+        consume(_move(value, "cpu"))
+        self.seconds += perf_counter() - started
+        self.flushes += 1
+
     def append(self, value, consume):
         size = _output_storage_bytes(value)
+        if size == 0 and self.max_bytes == 0:
+            self._copy_direct(value, consume)
+            return
         if not self._ensure_capacity(size):
             if self.pending:
                 self.flush()
             if not self._ensure_capacity(size):
-                started = perf_counter()
-                consume(_move(value, "cpu"))
-                self.seconds += perf_counter() - started
-                self.flushes += 1
+                self._copy_direct(value, consume)
                 return
         if self.pending_bytes + size > self.max_bytes:
             self.flush()
             if not self._ensure_capacity(size):
-                started = perf_counter()
-                consume(_move(value, "cpu"))
-                self.seconds += perf_counter() - started
-                self.flushes += 1
+                self._copy_direct(value, consume)
                 return
         self.pending.append((value, consume))
         self.pending_bytes += size
@@ -1526,8 +1529,16 @@ def execute_expert_region(
                             _ExpertOutputBatch(
                                 host_budget=host_budget,
                                 owner=f"{label} {device} expert output staging",
-                                device_budget=device_budget if capture else None,
-                                device=device if capture else None,
+                                device_budget=(
+                                    device_budget
+                                    if capture and device.type == "cuda"
+                                    else None
+                                ),
+                                device=(
+                                    device
+                                    if capture and device.type == "cuda"
+                                    else None
+                                ),
                             )
                         )
                         publications = []
