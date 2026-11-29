@@ -1003,64 +1003,39 @@ def execute_expert_region(
     result_lock = Lock()
     combine_state = ExitStack()
     save_context = nullcontext() if async_save else Lock()
-    combine = graph.combine_subgraph() if propagate else None
-    call_names = (
-        {
-            f"ep_result_{node.name}": str(node.target)
-            for node in graph.calls
-        }
-        if combine is not None
-        else {}
-    )
-    input_names = (
-        combine.input_names - call_names.keys()
-        if combine is not None
-        else frozenset()
-    )
-    result_names = (
-        {
-            placeholder: name
-            for placeholder, name in call_names.items()
-            if placeholder in combine.input_names
-        }
-        if combine is not None
-        else {}
-    )
-    passthrough = (
-        combine is not None
-        and all(
-            node.op in {"placeholder", "get_attr", "output"}
-            for node in combine.graph.nodes
+    combine = None
+    call_names = {}
+    input_names = frozenset()
+    result_names = {}
+    passthrough = False
+    stream_passthrough = False
+    stream_live_outputs = None
+    stream_live_inputs = None
+    stream_source_inputs = None
+    if propagate:
+        output_node = graph.graph.find_nodes(op="output")[0]
+        stream_live_outputs = _select_destination_output(
+            output_node.args[0], destination_input_names
         )
-    )
-    stream_passthrough = passthrough and not any(
-        node.op == "get_attr" for node in combine.graph.nodes
-    )
+        stream_live_inputs = set()
+        map_arg(stream_live_outputs, stream_live_inputs.add)
+        stream_passthrough = all(
+            node.op in {"placeholder", "call_module", "get_attr"}
+            and (node.op != "call_module" or node in graph.calls)
+            for node in stream_live_inputs
+        ) and not any(node.op == "get_attr" for node in stream_live_inputs)
+        if stream_passthrough:
+            stream_source_inputs = {
+                str(node.target)
+                for node in stream_live_inputs
+                if node.op == "placeholder"
+            }
     streamed_batches = set()
     stream_lock = Lock()
     stream_host_bytes = 0
     stream_commit_seconds = 0.0
     stream_combine = None
     if stream_passthrough:
-        output_node = combine.graph.find_nodes(op="output")[0]
-        live_outputs = _select_destination_output(
-            output_node.args[0], destination_input_names
-        )
-        live_inputs = set()
-        map_arg(live_outputs, live_inputs.add)
-        source_inputs = {
-            str(node.target)
-            for node in live_inputs
-            if node.op == "placeholder"
-        } - call_names.keys()
-        attributes = {}
-        for node in live_inputs:
-            if node.op == "get_attr":
-                value = adapter.model
-                for component in str(node.target).split("."):
-                    value = getattr(value, component)
-                attributes[node] = value
-
         def stream_combine():
             nonlocal stream_host_bytes, stream_commit_seconds
             with stream_lock:
@@ -1074,22 +1049,20 @@ def execute_expert_region(
                         continue
                     source = (
                         boundaries.read_for_routing(
-                            boundary_index, batch, source_inputs
+                            boundary_index, batch, stream_source_inputs
                         )
-                        if source_inputs
+                        if stream_source_inputs
                         else {}
                     )
-                    projected = attributes.copy()
-                    for node in live_inputs:
-                        if node.op == "get_attr":
-                            continue
-                        if node.target in call_names:
+                    projected = {}
+                    for node in stream_live_inputs:
+                        if node in graph.calls:
                             projected[node] = result_store.pop(
-                                (batch, call_names[node.target])
+                                (batch, str(node.target))
                             )
                         else:
                             projected[node] = source[node.target]
-                    output = map_arg(live_outputs, projected.__getitem__)
+                    output = map_arg(stream_live_outputs, projected.__getitem__)
                     stream_host_bytes += _tensor_bytes(output)
                     commit_started = perf_counter()
                     boundaries.commit_propagated_batch(
@@ -1854,6 +1827,20 @@ def execute_expert_region(
                 "windows": [window.to_dict() for window in windows],
             }
 
+        combine = graph.combine_subgraph()
+        call_names = {
+            f"ep_result_{node.name}": str(node.target) for node in graph.calls
+        }
+        input_names = combine.input_names - call_names.keys()
+        result_names = {
+            placeholder: name
+            for placeholder, name in call_names.items()
+            if placeholder in combine.input_names
+        }
+        passthrough = all(
+            node.op in {"placeholder", "get_attr", "output"}
+            for node in combine.graph.nodes
+        )
         primary = parallel.devices[0]
         combine_plan = weight_session.plan(combine)
         if combine_plan.targets:
