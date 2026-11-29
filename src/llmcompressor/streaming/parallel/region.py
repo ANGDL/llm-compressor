@@ -1012,6 +1012,7 @@ def execute_expert_region(
     stream_live_outputs = None
     stream_live_inputs = None
     stream_source_inputs = None
+    stream_required_experts = frozenset()
     if propagate:
         output_node = graph.graph.find_nodes(op="output")[0]
         stream_live_outputs = _select_destination_output(
@@ -1030,6 +1031,11 @@ def execute_expert_region(
                 for node in stream_live_inputs
                 if node.op == "placeholder"
             }
+            stream_required_experts = frozenset(
+                str(node.target)
+                for node in stream_live_inputs
+                if node in graph.calls
+            )
     streamed_batches = set()
     stream_lock = Lock()
     stream_host_bytes = 0
@@ -1044,7 +1050,7 @@ def execute_expert_region(
                         continue
                     if not all(
                         (batch, name) in result_store
-                        for name in graph.expert_names
+                        for name in stream_required_experts
                     ):
                         continue
                     source = (
@@ -1655,6 +1661,8 @@ def execute_expert_region(
                         output_batch.flush()
                         for publish in publications:
                             publish()
+                            if stream_combine is not None:
+                                stream_combine()
                         phase_stats["output_move_s"] = output_batch.seconds
                     streaming_logger.info(
                         f"{label} | EP window {phase} dispatch timing | "
