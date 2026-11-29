@@ -1720,11 +1720,18 @@ def _run_subgraph_streaming_pipeline(
 
                     def prefetch_during_combine(expert_output_bytes):
                         boundary_bytes = sum(
-                            _boundary_nbytes(
-                                boundaries.get(group_start, batch, device="meta")
-                            )
+                            route_profile.boundary_bytes.get(batch, 0)
                             for batch in batches
                         )
+                        if not boundary_bytes:
+                            boundary_bytes = sum(
+                                _boundary_nbytes(
+                                    boundaries.get(
+                                        group_start, batch, device="meta"
+                                    )
+                                )
+                                for batch in batches
+                            )
                         submit_ep_prefetch(
                             group_index + 1,
                             next_ep_plan,
