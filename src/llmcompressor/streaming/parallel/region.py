@@ -1082,7 +1082,7 @@ def execute_expert_region(
                             continue
                         if node.target in call_names:
                             projected[node] = result_store.pop(
-                                batch, call_names[node.target]
+                                (batch, call_names[node.target])
                             )
                         else:
                             projected[node] = source[node.target]
