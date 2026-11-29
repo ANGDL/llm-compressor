@@ -208,14 +208,28 @@ def _tensor_token_count(tensor: torch.Tensor, name: str | None = None) -> int:
     return int(prod(tensor.shape[:2]))
 
 
-def _boundary_token_count(value: Any, name: str | None = None) -> int:
+def _boundary_token_count(
+    value: Any,
+    name: str | None = None,
+    *,
+    max_sequence_length: int | None = None,
+) -> int:
     if isinstance(value, torch.Tensor):
-        return _tensor_token_count(value, name)
+        count = _tensor_token_count(value, name)
+        return (
+            min(count, max_sequence_length)
+            if max_sequence_length is not None
+            else count
+        )
     if isinstance(value, Mapping):
         named = []
         unnamed = []
         for item_name, item in value.items():
-            count = _boundary_token_count(item, str(item_name))
+            count = _boundary_token_count(
+                item,
+                str(item_name),
+                max_sequence_length=max_sequence_length,
+            )
             if str(item_name) in _TOKEN_METADATA_NAMES:
                 named.append(count)
             else:
@@ -223,7 +237,14 @@ def _boundary_token_count(value: Any, name: str | None = None) -> int:
         return max(named or unnamed, default=0)
     if isinstance(value, (list, tuple)):
         return max(
-            (_boundary_token_count(item, name) for item in value),
+            (
+                _boundary_token_count(
+                    item,
+                    name,
+                    max_sequence_length=max_sequence_length,
+                )
+                for item in value
+            ),
             default=0,
         )
     return 0
@@ -826,6 +847,7 @@ def _iter_execution_batches(
     device: torch.device,
     token_capacity: int | None,
     input_bytes_capacity: int | None = None,
+    max_sequence_length: int | None = None,
     telemetry: EPPhaseLogger | None = None,
 ):
     """Load independent boundary inputs within token and byte limits."""
@@ -866,7 +888,10 @@ def _iter_execution_batches(
             else:
                 value = boundaries.get(boundary_index, batch_index, device="meta")
                 input_bytes = _boundary_nbytes(value)
-            tokens = _boundary_token_count({name: value[name] for name in input_names})
+            tokens = _boundary_token_count(
+                {name: value[name] for name in input_names},
+                max_sequence_length=max_sequence_length,
+            )
             del value
         if token_capacity is not None and tokens > token_capacity:
             raise DeviceMemoryError(
@@ -1155,7 +1180,7 @@ def _copy_remaining_tensors(
         del value
 
 
-def run_subgraph_streaming_pipeline(
+def _run_subgraph_streaming_pipeline(
     *,
     adapter: TracedBoundaryAdapter,
     checkpoint: str | Path,
@@ -1433,13 +1458,18 @@ def run_subgraph_streaming_pipeline(
                 max_pending=len(expert_parallel.devices) if expert_parallel else 1,
             )
             direct_writer = async_direct_writer
-        ep_prefetch = expert_parallel is not None and not checkpoint_progress
+        ep_prefetch = (
+            expert_parallel is not None
+            and not checkpoint_progress
+            and not adapter.persistent_modules
+        )
         prefetcher = (
             SubgraphPrefetcher(
                 adapter.weight_session,
                 device=device if _async_h2d_enabled() else None,
             )
-            if expert_parallel is None or ep_prefetch
+            if (expert_parallel is None or ep_prefetch)
+            and not adapter.persistent_modules
             else None
         )
         streaming_logger.info(
@@ -1505,6 +1535,8 @@ def run_subgraph_streaming_pipeline(
 
             @lru_cache(maxsize=2)
             def region_for_group(index):
+                if adapter.persistent_modules:
+                    return None
                 if not getattr(
                     window_adapter, "supports_independent_expert_windows", False
                 ):
@@ -1799,7 +1831,12 @@ def run_subgraph_streaming_pipeline(
                             {
                                 name: execution_metadata.values[name]
                                 for name in group_inputs
-                            }
+                            },
+                            max_sequence_length=(
+                                max_seq_length
+                                if adapter.persistent_modules
+                                else None
+                            ),
                         )
                         num_tokens += batch_tokens
                         batch_token_counts.append(batch_tokens)
@@ -1952,7 +1989,11 @@ def run_subgraph_streaming_pipeline(
                                             "start a new run to replan"
                                         )
                                 else:
-                                    maximum = num_tokens
+                                    maximum = (
+                                        max_batch_tokens
+                                        if adapter.persistent_modules
+                                        else num_tokens
+                                    )
                                     if expert_parallel_token_budget != "auto":
                                         maximum = min(
                                             maximum, expert_parallel_token_budget
@@ -2271,6 +2312,11 @@ def run_subgraph_streaming_pipeline(
                                 device=device,
                                 token_capacity=execution_tokens,
                                 input_bytes_capacity=execution_bytes,
+                                max_sequence_length=(
+                                    max_seq_length
+                                    if adapter.persistent_modules
+                                    else None
+                                ),
                                 telemetry=ep_metrics,
                             ):
                                 for batch_index in batch_indices:
@@ -2440,6 +2486,11 @@ def run_subgraph_streaming_pipeline(
                                     device=device,
                                     token_capacity=execution_tokens,
                                     input_bytes_capacity=execution_bytes,
+                                    max_sequence_length=(
+                                        max_seq_length
+                                        if adapter.persistent_modules
+                                        else None
+                                    ),
                                     telemetry=ep_metrics,
                                 ):
                                     next_values = _forward_target_group_many(
@@ -2665,3 +2716,7 @@ def run_subgraph_streaming_pipeline(
     streaming_logger.info("complete")
     output_staging = staging_dir if checkpoint_progress else publish_dir
     return artifact_dir, output_staging, run_fingerprint
+
+
+def run_subgraph_streaming_pipeline(**kwargs):
+    return _run_subgraph_streaming_pipeline(**kwargs)

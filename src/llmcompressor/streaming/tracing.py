@@ -9,6 +9,7 @@ from itertools import chain, groupby
 from typing import Any, Iterator
 
 import torch
+from compressed_tensors.utils import patch_attr
 from torch import nn
 from torch.fx import Graph
 
@@ -45,6 +46,18 @@ class _PrefixDependencyDetected(RuntimeError):
     def __init__(self, module_name: str):
         super().__init__(module_name)
         self.module_name = module_name
+
+
+@contextmanager
+def _traced_runtime_context():
+    """Keep model runtime branches aligned with the FX tracing contract."""
+
+    compiler = getattr(torch, "compiler", None)
+    with ExitStack() as stack:
+        for flag in ("_is_compiling_flag", "_is_exporting_flag"):
+            if compiler is not None and hasattr(compiler, flag):
+                stack.enter_context(patch_attr(compiler, flag, True))
+        yield
 
 
 def _project_through_target(
@@ -161,6 +174,7 @@ class TracedBoundaryAdapter:
     device: torch.device
     dtype: torch.dtype
     _target_subgraphs: tuple[Subgraph, ...]
+    persistent_modules: tuple[str, ...] = ()
     _prefix_runtime_modules: tuple[str, ...] | None = None
     _prefix_runtime_parameters: tuple[str, ...] | None = None
     execution: StreamingExecutionDescriptor | None = None
@@ -245,6 +259,7 @@ class TracedBoundaryAdapter:
                 disable_cache(self.model),
                 eval_context(self.model),
                 disable_hf_kernels(self.model),
+                _traced_runtime_context(),
             ):
                 for batch in batch_iterator:
                     self._validate_input_contract(batch)
@@ -269,6 +284,7 @@ class TracedBoundaryAdapter:
             disable_cache(self.model),
             eval_context(self.model),
             disable_hf_kernels(self.model),
+            _traced_runtime_context(),
         ):
             while True:
                 pending = tuple(name for name in candidates if name not in discovered)
@@ -361,7 +377,7 @@ class TracedBoundaryAdapter:
         modules, parameters = self._target_load_dependencies(index)
         return self.weight_session.plan(
             self.target_subgraphs[index],
-            include_modules=modules,
+            include_modules=(*self.persistent_modules, *modules),
             include_parameters=parameters,
         )
 
@@ -375,8 +391,9 @@ class TracedBoundaryAdapter:
         dependencies = [self._target_load_dependencies(index) for index in indices]
         return self.weight_session.plan_subgraphs(
             tuple(self.target_subgraphs[index] for index in indices),
-            include_modules=tuple(
-                name for modules, _parameters in dependencies for name in modules
+            include_modules=(
+                *self.persistent_modules,
+                *(name for modules, _parameters in dependencies for name in modules),
             ),
             include_parameters=tuple(
                 name for _modules, parameters in dependencies for name in parameters
@@ -461,7 +478,7 @@ class TracedBoundaryAdapter:
             )
             helper_plan = self.weight_session.plan(
                 subgraph,
-                include_modules=modules,
+                include_modules=(*self.persistent_modules, *modules),
                 include_parameters=parameters,
                 exclude_modules=(target_name,),
             )
@@ -477,7 +494,6 @@ class TracedBoundaryAdapter:
         for name in subgraph.consumed_names:
             result.pop(name, None)
         return result
-
 
 def trace_streaming_boundaries(
     *,
@@ -542,16 +558,20 @@ def trace_streaming_boundaries(
         subgraph for group in reversed(projected_groups) for subgraph in group
     ]
     trace_consumed_names(target_subgraphs)
+    loader = TargetWeightLoader(model, source, materializer, dtype_policy=dtype_policy)
+    weight_session = SubgraphWeightSession(
+        model, source, materializer, dtype_policy=dtype_policy
+    )
+    persistent_modules = tuple(
+        name
+        for name in plan.persistent_module_names
+        if weight_session.has_checkpoint_state(name)
+    )
     execution = replace(
         describe_streaming_execution(model, plan.target_names, sample_batch),
         graph_fingerprint=fingerprint_execution_graph(
             (plan.subgraphs[0], *target_subgraphs)
         ),
-    )
-
-    loader = TargetWeightLoader(model, source, materializer, dtype_policy=dtype_policy)
-    weight_session = SubgraphWeightSession(
-        model, source, materializer, dtype_policy=dtype_policy
     )
 
     specialized_input_names = tuple(
@@ -570,6 +590,7 @@ def trace_streaming_boundaries(
         device=torch.device(device),
         dtype=dtype,
         _target_subgraphs=tuple(target_subgraphs),
+        persistent_modules=persistent_modules,
         execution=execution,
         specialized_input_names=specialized_input_names,
     )

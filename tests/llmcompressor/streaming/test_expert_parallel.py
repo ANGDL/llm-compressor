@@ -99,6 +99,38 @@ def _graph(model, *, mutation=True):
     return Subgraph(graph, input_names={"hidden", "indices"}, consumed_names=set())
 
 
+def _mutate_kwargs(value, **kwargs):
+    kwargs["options"]["seen"] = True
+    return value
+
+
+def test_forward_many_copies_fx_kwargs_before_calling_functions():
+    model = _MoE(count=1)
+    graph = Graph()
+    hidden = graph.placeholder("hidden")
+    mutated = graph.call_function(
+        _mutate_kwargs,
+        (hidden,),
+        {"options": {"flag": False}},
+    )
+    output = graph.call_module("experts.0", (mutated,))
+    graph.output({"result": output})
+    subgraph = Subgraph(
+        graph, input_names={"hidden"}, consumed_names=set()
+    )
+    plan = ExpertParallelPlan.from_model(
+        model, ("experts.0",), ["cpu:0", "cpu:1"]
+    )
+
+    with ExpertParallelExecutor(model, plan) as executor:
+        result = executor.forward_many(
+            [subgraph],
+            [{"hidden": torch.randn(2, 4)}],
+        )
+
+    assert result[0]["result"].shape == (2, 4)
+
+
 @pytest.mark.parametrize("slots", [2, 4, 8])
 def test_placement_handles_uneven_experts_and_preserves_shared_owner(slots):
     model = _MoE()

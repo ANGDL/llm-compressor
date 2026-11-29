@@ -37,6 +37,16 @@ from .telemetry import EPPhaseLogger
 from .topology import EPTopology
 
 
+def _thaw_fx_value(value):
+    if isinstance(value, Mapping):
+        return {key: _thaw_fx_value(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return tuple(_thaw_fx_value(item) for item in value)
+    if isinstance(value, list):
+        return [_thaw_fx_value(item) for item in value]
+    return value
+
+
 def resolve_expert_parallel_devices(
     devices: Sequence[torch.device | str] | None,
     primary: torch.device,
@@ -1211,6 +1221,8 @@ class ExpertParallelExecutor:
                         (node.args, node.kwargs),
                         node_values[index].__getitem__,
                     )
+                    args = _thaw_fx_value(args)
+                    kwargs = _thaw_fx_value(kwargs)
                     if node.op == "placeholder":
                         finish(index, node, values[index][str(node.target)])
                     elif node.op == "get_attr":

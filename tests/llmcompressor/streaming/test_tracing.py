@@ -2,6 +2,7 @@ from operator import getitem
 
 import pytest
 import torch
+from compressed_tensors.utils import patch_attr
 from safetensors.torch import save_file
 from torch import nn
 from torch.fx import Graph
@@ -46,6 +47,81 @@ class _DeclaredParameterPrefixModel(_MultimodalPrefixModel):
         if stage == "prefix":
             return ("prefix_bias",)
         return ()
+
+
+class _CompileSensitivePrefix(nn.Module):
+    def __init__(self, observed_flags):
+        super().__init__()
+        self.observed_flags = observed_flags
+
+    def forward(self, value):
+        compiling = bool(getattr(torch.compiler, "_is_compiling_flag", False))
+        self.observed_flags.append(compiling)
+        if not compiling:
+            mask = None
+            return mask[:, :, None]
+        return value
+
+
+class _CompileSensitivePrefixModel(nn.Module):
+    def __init__(self, observed_flags):
+        super().__init__()
+        self.prefix = _CompileSensitivePrefix(observed_flags)
+        self.layers = nn.ModuleList([nn.Linear(4, 4)])
+
+
+def test_calibration_boundaries_keep_trace_compile_semantics(tmp_path, monkeypatch):
+    observed_flags = []
+    reference = _CompileSensitivePrefixModel(observed_flags)
+    checkpoint = tmp_path / "model.safetensors"
+    save_file(reference.state_dict(), checkpoint)
+
+    model = _CompileSensitivePrefixModel(observed_flags)
+    model.to("meta")
+    prefix_graph = Graph()
+    value = prefix_graph.placeholder("value")
+    hidden = prefix_graph.call_module("prefix", (value,))
+    prefix_graph.output({"hidden": hidden})
+    target_graph = Graph()
+    hidden = target_graph.placeholder("hidden")
+    target = target_graph.call_module("layers.0", (hidden,))
+    target_graph.output({"hidden": target})
+    plan = SequentialExecutionPlan(
+        subgraphs=(
+            Subgraph(
+                graph=prefix_graph,
+                input_names={"value"},
+                consumed_names=set(),
+            ),
+            Subgraph(
+                graph=target_graph,
+                input_names={"hidden"},
+                consumed_names=set(),
+            ),
+        ),
+        target_names=("layers.0",),
+        target_subgraph_indices=(1,),
+    )
+    monkeypatch.setattr(
+        "llmcompressor.streaming.tracing.trace_sequential_plan",
+        lambda *args, **kwargs: plan,
+    )
+
+    data = torch.randn(1, 2, 4)
+    adapter = trace_streaming_boundaries(
+        model=model,
+        source=SafetensorsWeightSource(checkpoint),
+        sample_batch={"value": data},
+        device="cpu",
+        dtype=torch.float32,
+    )
+    with patch_attr(torch.compiler, "_is_compiling_flag", False), patch_attr(
+        torch.compiler, "_is_exporting_flag", False
+    ):
+        boundaries = list(adapter.calibration_boundaries([{"value": data}]))
+
+    assert len(boundaries) == 1
+    assert observed_flags == [True, True]
 
 
 class _GroupedParameterModel(nn.Module):
