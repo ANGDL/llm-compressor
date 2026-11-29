@@ -270,6 +270,32 @@ def test_extra_text_is_only_paired_with_image_rows():
     ]
 
 
+def test_supplementary_text_system_message_is_moved_to_front():
+    image = Image.new("RGB", (2, 3), "blue")
+    messages = build_calibration_messages(
+        {"image": image, "caption": "blue image"},
+        {
+            "messages": [
+                {"role": "system", "content": "be concise"},
+                {"role": "user", "content": "describe"},
+                {"role": "assistant", "content": "a blue image"},
+            ]
+        },
+        image_format="image",
+    )
+
+    assert [message["role"] for message in messages] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+    ]
+    assert messages[0]["content"] == [{"type": "text", "text": "be concise"}]
+    assert messages[1]["content"][0] == {"type": "image", "image": image}
+    assert messages[2]["content"] == [{"type": "text", "text": "blue image"}]
+
+
 def test_supplementary_text_preprocessor_leaves_primary_rows_untouched(monkeypatch):
     primary = Dataset.from_dict({"text": ["primary text"]})
     supplementary = Dataset.from_dict({"text": [" extra text "], "meta": ["ignored"]})

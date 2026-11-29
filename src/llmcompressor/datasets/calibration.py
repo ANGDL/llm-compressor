@@ -104,6 +104,10 @@ def build_calibration_messages(
     image block with a flat ``image_url`` string for Kimi K2.5/K2.6.
     Text-only records use the same normalized messages as the dataset loader.
     Tokenized records should bypass message construction.
+
+    System messages from the supplementary text record are moved to the front
+    of the combined conversation. Chat templates require system messages to be
+    first, and appending them after the image turn breaks that contract.
     """
     if image_format not in {"image", "url", "image_url", "image_url_flat"}:
         raise ValueError(f"Unsupported image format: {image_format!r}")
@@ -135,7 +139,14 @@ def build_calibration_messages(
         },
     ]
     if text_example is not None:
-        messages.extend(format_calibration_text(text_example))
+        text_messages = format_calibration_text(text_example)
+        system_messages = [
+            message for message in text_messages if message["role"] == "system"
+        ]
+        conversational_messages = [
+            message for message in text_messages if message["role"] != "system"
+        ]
+        messages = system_messages + messages + conversational_messages
     return messages
 
 
