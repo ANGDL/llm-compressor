@@ -1033,12 +1033,15 @@ def execute_expert_region(
             for node in combine.graph.nodes
         )
     )
+    stream_passthrough = passthrough and not any(
+        node.op == "get_attr" for node in combine.graph.nodes
+    )
     streamed_batches = set()
     stream_lock = Lock()
     stream_host_bytes = 0
     stream_commit_seconds = 0.0
     stream_combine = None
-    if passthrough:
+    if stream_passthrough:
         output_node = combine.graph.find_nodes(op="output")[0]
         live_outputs = _select_destination_output(
             output_node.args[0], destination_input_names
@@ -1830,7 +1833,7 @@ def execute_expert_region(
                 sum(reservation.committed_bytes for reservation in result_reservations)
             )
 
-        if passthrough:
+        if stream_combine is not None:
             stream_combine()
             if len(streamed_batches) != len(batches):
                 missing = sorted(set(batches) - streamed_batches)
@@ -1871,6 +1874,71 @@ def execute_expert_region(
                     dtype=target_dtype,
                 )
             )
+
+        if passthrough:
+            output_node = combine.graph.find_nodes(op="output")[0]
+            live_outputs = _select_destination_output(
+                output_node.args[0], destination_input_names
+            )
+            live_inputs = set()
+            map_arg(live_outputs, live_inputs.add)
+            source_inputs = (
+                {
+                    str(node.target) for node in live_inputs
+                    if node.op == "placeholder"
+                } - call_names.keys()
+            )
+            attributes = {}
+            for node in live_inputs:
+                if node.op == "get_attr":
+                    value = adapter.model
+                    for component in str(node.target).split("."):
+                        value = getattr(value, component)
+                    attributes[node] = value
+            host_bytes = 0
+            commit_seconds = 0.0
+            for batch in batches:
+                source = (
+                    boundaries.read_for_routing(boundary_index, batch, source_inputs)
+                    if source_inputs
+                    else {}
+                )
+                projected = attributes.copy()
+                for node in live_inputs:
+                    if node.op == "get_attr":
+                        continue
+                    if node.target in call_names:
+                        projected[node] = result_store[batch, call_names[node.target]]
+                    else:
+                        projected[node] = source[node.target]
+                output = map_arg(live_outputs, projected.__getitem__)
+                host_bytes += _tensor_bytes(output)
+                commit_started = perf_counter()
+                boundaries.commit_propagated_batch(
+                    boundary_index,
+                    destination_boundary,
+                    batch,
+                    output,
+                    consumed_names=graph.consumed,
+                    reuse_source_aliases=True,
+                    take_ownership=True,
+                )
+                commit_seconds += perf_counter() - commit_started
+                for name in result_names.values():
+                    del result_store[batch, name]
+                del source, projected, output
+            streaming_logger.info(
+                f"{label} | EP combine coalesced transfer | "
+                f"batches={len(batches)} | mode=cpu_passthrough | "
+                f"tensors=0 | bytes=0 | output_tensors=0 | output_bytes=0 | "
+                f"output_flushes=0 | prefetch_fallbacks=0 | host_bytes={host_bytes} | "
+                f"commit_s={commit_seconds:.2f} | "
+                f"wall_s={perf_counter() - combine_started_at:.2f}"
+            )
+            return {
+                "placement": placement.to_dict(),
+                "windows": [window.to_dict() for window in windows],
+            }
 
         copy_stream = (
             torch.cuda.Stream(device=primary) if primary.type == "cuda" else None
