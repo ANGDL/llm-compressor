@@ -239,6 +239,65 @@ def test_expert_output_batch_falls_back_when_host_staging_is_rejected(monkeypatc
     for output, value in zip(received, expected):
         torch.testing.assert_close(output, value)
 
+
+def test_expert_output_batch_grows_from_actual_output_size():
+    received = []
+    budget = DeviceMemoryBudget(available_bytes=64, safety_reserve_fraction=0)
+    with _ExpertOutputBatch(
+        host_budget=None,
+        owner="test",
+        device_budget=budget,
+        device="cpu",
+    ) as outputs:
+        outputs.append(torch.ones(4), received.append)
+        outputs.append(torch.ones(4), received.append)
+        assert outputs.max_bytes == 32
+        assert outputs.pending_bytes == 32
+        outputs.append(torch.ones(4), received.append)
+        assert outputs.max_bytes == 64
+        assert outputs.pending_bytes == 48
+
+    assert outputs.flushes == 1
+    assert not budget._reservations
+    assert len(received) == 3
+
+
+def test_expert_output_batch_flushes_when_growth_exceeds_budget():
+    received = []
+    budget = DeviceMemoryBudget(available_bytes=48, safety_reserve_fraction=0)
+    with _ExpertOutputBatch(
+        host_budget=None,
+        owner="test",
+        device_budget=budget,
+        device="cpu",
+    ) as outputs:
+        outputs.append(torch.ones(4), received.append)
+        outputs.append(torch.ones(8), received.append)
+        outputs.append(torch.ones(16), received.append)
+
+    assert outputs.max_bytes == 48
+    assert outputs.flushes == 2
+    assert not budget._reservations
+    assert len(received) == 3
+
+
+def test_expert_output_batch_direct_copies_when_one_output_does_not_fit():
+    received = []
+    budget = DeviceMemoryBudget(available_bytes=8, safety_reserve_fraction=0)
+    with _ExpertOutputBatch(
+        host_budget=None,
+        owner="test",
+        device_budget=budget,
+        device="cpu",
+    ) as outputs:
+        outputs.append(torch.ones(4), received.append)
+
+    assert outputs.max_bytes == 0
+    assert outputs.flushes == 1
+    assert not budget._reservations
+    torch.testing.assert_close(received[0], torch.ones(4))
+
+
 def grouped_values():
     for batch in values():
         indices = batch["indices"]

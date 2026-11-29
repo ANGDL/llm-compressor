@@ -187,32 +187,88 @@ class _ExpertInputCache:
 
 
 class _ExpertOutputBatch:
-    """Bound device output retention and amortize host synchronization."""
+    """Adapt device output retention to the actual expert output sizes."""
 
-    def __init__(self, *, max_bytes, host_budget, owner, max_outputs=32):
+    def __init__(
+        self,
+        *,
+        max_bytes=0,
+        host_budget,
+        owner,
+        max_outputs=32,
+        device_budget=None,
+        device=None,
+    ):
+        if max_bytes < 0:
+            raise ValueError("max_bytes must be non-negative")
+        if max_outputs < 1:
+            raise ValueError("max_outputs must be positive")
         self.max_bytes = max_bytes
         self.host_budget = host_budget
         self.owner = owner
         self.max_outputs = max_outputs
+        self.device_budget = device_budget
+        self.device = torch.device(device) if device is not None else None
+        self._reservations = []
         self.pending = []
         self.pending_bytes = 0
         self.flushes = 0
         self.seconds = 0.0
 
+    def _reserve_capacity(self, required_bytes):
+        if required_bytes <= self.max_bytes:
+            return True
+        if self.device_budget is None or self.device is None:
+            return False
+        try:
+            reservation = self.device_budget.reserve(
+                self.owner,
+                required_bytes - self.max_bytes,
+                device=self.device,
+            )
+        except DeviceMemoryError:
+            return False
+        self._reservations.append(reservation)
+        self.max_bytes = required_bytes
+        return True
+
+    def _ensure_capacity(self, size):
+        required = self.pending_bytes + size
+        if required <= self.max_bytes:
+            return True
+        lookahead = min(2, self.max_outputs)
+        target = self.pending_bytes + size * lookahead
+        if self._reserve_capacity(target):
+            return True
+        return self._reserve_capacity(required)
+
     def append(self, value, consume):
         size = _output_storage_bytes(value)
-        if self.pending and self.pending_bytes + size > self.max_bytes:
+        if not self._ensure_capacity(size):
+            if self.pending:
+                self.flush()
+            if not self._ensure_capacity(size):
+                started = perf_counter()
+                consume(_move(value, "cpu"))
+                self.seconds += perf_counter() - started
+                self.flushes += 1
+                return
+        if self.pending_bytes + size > self.max_bytes:
             self.flush()
-        if size > self.max_bytes // 2 or self.max_bytes == 0:
-            started = perf_counter()
-            consume(_move(value, "cpu"))
-            self.seconds += perf_counter() - started
-            self.flushes += 1
-            return
+            if not self._ensure_capacity(size):
+                started = perf_counter()
+                consume(_move(value, "cpu"))
+                self.seconds += perf_counter() - started
+                self.flushes += 1
+                return
         self.pending.append((value, consume))
         self.pending_bytes += size
         if len(self.pending) >= self.max_outputs:
             self.flush()
+
+    def _close_reservations(self):
+        while self._reservations:
+            self._reservations.pop().close()
 
     def flush(self):
         if not self.pending:
@@ -259,10 +315,13 @@ class _ExpertOutputBatch:
         return self
 
     def __exit__(self, exc_type, _exc_value, _traceback):
-        if exc_type is None:
-            self.flush()
-        self.pending.clear()
-        self.pending_bytes = 0
+        try:
+            if exc_type is None:
+                self.flush()
+        finally:
+            self.pending.clear()
+            self.pending_bytes = 0
+            self._close_reservations()
 
 
 @dataclass
@@ -1463,26 +1522,12 @@ def execute_expert_region(
                             max_bytes=input_cap, device=device
                         )
                         output_stack.callback(input_cache.close)
-                        output_cap = 0
-                        if capture and device.type == "cuda":
-                            usable = device_budget.usable_bytes(device)
-                            if usable:
-                                output_cap = min(512 * 2**20, usable // 8)
-                                try:
-                                    output_stack.enter_context(
-                                        device_budget.reserve(
-                                            f"{label} {device} expert output staging",
-                                            output_cap,
-                                            device=device,
-                                        )
-                                    )
-                                except DeviceMemoryError:
-                                    output_cap = 0
                         output_batch = output_stack.enter_context(
                             _ExpertOutputBatch(
-                                max_bytes=output_cap,
                                 host_budget=host_budget,
                                 owner=f"{label} {device} expert output staging",
+                                device_budget=device_budget if capture else None,
+                                device=device if capture else None,
                             )
                         )
                         publications = []

@@ -72,6 +72,17 @@ reserves the additional capacity while retaining the prefetch reservation. A
 capacity failure releases the prepared weights and reservations before target
 execution.
 
+Expert propagation output staging uses the same admission model. It starts with no
+fixed device-sized pool, measures each output's backing storage, and grows its
+reservation when the pending batch cannot hold the next output. The growth target
+tries to retain the pending outputs plus two outputs of the current size, subject
+to `max_outputs` and the device budget. If that reservation cannot be admitted,
+the batch is flushed and the current output is retried against the remaining
+capacity; only an output that cannot fit by itself is copied directly to CPU.
+This keeps the policy independent of a model-specific absolute threshold and
+allows larger Qwen or DeepSeek batches to use the capacity their actual outputs
+require.
+
 ## Class model
 
 The following class diagram is the normative implementation contract.
