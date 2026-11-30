@@ -837,6 +837,11 @@ the respective processor or example.
 
 The GLM-5.3, Kimi K2.5/K2.6 WNa8, and Qwen3.5 MoE iMatrix RTN examples in
 `examples/multimodal_vision` use the same helpers for image/text calibration.
+The streaming GLM-5.3-Flash example in
+`examples/streaming_oneshot/glm5_next_wNa8.py` supports the same mixed W4A8
+recipe with optional GPTQ (`--use-gptq-quantization`) and single-process expert
+parallelism (`--expert-parallel-devices`). Its EP token budget can be left at
+`auto` so capacities are derived from the available device memory.
 `load_calibration_datasets(..., text_preprocess=...)` allows a model-specific
 policy for supplementary text. Qwen uses it to trim whitespace and map
 unsupported or missing chat roles to `user` before cyclic pairing.

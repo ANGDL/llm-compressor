@@ -1,9 +1,12 @@
-"""Stream GLM-5.3-Flash calibration and mixed W4A8/W8A8 RTN quantization.
+"""Stream GLM-5.3-Flash calibration and mixed W4A8/W8A8 quantization.
 
 This example uses the out-of-core :func:`streaming_oneshot` frontend. Packed
 routed experts are linearized by the frontend before recipe targets are resolved.
 Routed expert projections use W4A8, while selected attention and dense/shared MLP
-projections use W8A8.
+projections use W8A8. RTN is used by default; pass
+``--use-gptq-quantization`` to use GPTQ with the same target selection.
+Routed experts can be distributed across multiple CUDA devices with
+``--expert-parallel-devices``.
 KDA/indexer parameters, norms, embeddings, heads, and the visual branch remain
 in their source dtype. The text config must provide a non-empty
 ``linear_attn_config.kda_layers`` layout with valid layer indices; missing or
@@ -18,6 +21,16 @@ Example::
         --text-calibration-samples 256 \
         --num-calibration-samples 256 \
         --output-dir /models/GLM-5.3-Flash-WNA8
+
+For GPTQ with four expert-parallel owners::
+
+    python examples/streaming_oneshot/glm5_next_wNa8.py \
+        --model-id /models/GLM-5.3-Flash-BF16 \
+        --dataset-id lmms-lab/flickr30k \
+        --num-calibration-samples 128 \
+        --use-gptq-quantization \
+        --expert-parallel-devices cuda:0 cuda:1 cuda:2 cuda:3 \
+        --output-dir /models/GLM-5.3-Flash-WNA8-GPTQ-EP4
 """
 
 from __future__ import annotations
@@ -46,6 +59,7 @@ from llmcompressor.datasets import (
     load_calibration_datasets,
 )
 from llmcompressor.modeling.glm5_next import attach_mtp_layer
+from llmcompressor.modifiers.gptq import GPTQModifier
 from llmcompressor.modifiers.quantization import QuantizationModifier
 from llmcompressor.streaming import streaming_oneshot
 
@@ -154,9 +168,7 @@ def main() -> None:
     parser.add_argument("--model-id", type=Path, required=True)
     parser.add_argument("--dataset-id", nargs="+", default=["lmms-lab/flickr30k"])
     parser.add_argument("--dataset-split", default="test")
-    parser.add_argument(
-        "--text-dataset-id", default="HuggingFaceH4/ultrachat_200k"
-    )
+    parser.add_argument("--text-dataset-id", default="HuggingFaceH4/ultrachat_200k")
     parser.add_argument("--text-dataset-split", default="train_sft")
     parser.add_argument("--text-calibration-samples", type=int, default=0)
     parser.add_argument("--num-calibration-samples", type=positive_int, default=32)
@@ -166,6 +178,16 @@ def main() -> None:
     parser.add_argument("--work-dir", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument(
+        "--expert-parallel-devices",
+        nargs="+",
+        help="Expert owner devices, e.g. cuda:0 cuda:1; first must match --device.",
+    )
+    parser.add_argument(
+        "--expert-parallel-token-budget",
+        default="auto",
+        help="Per-owner routed token ceiling, or auto for memory-based capacities.",
+    )
     parser.add_argument(
         "--use-float32-scale-dtype", action=argparse.BooleanOptionalAction
     )
@@ -191,11 +213,48 @@ def main() -> None:
         action=argparse.BooleanOptionalAction,
         default=False,
     )
+    parser.add_argument(
+        "--async-save",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Overlap checkpoint writes with computation. Defaults to enabled for "
+            "EP runs unless --checkpoint-progress is set."
+        ),
+    )
+    parser.add_argument(
+        "--use-gptq-quantization",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Use GPTQ instead of RTN for the selected targets.",
+    )
+    parser.add_argument(
+        "--propagate-error",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Control updated-weight propagation for GPTQ; RTN keeps the default "
+            "calibration-output reuse behavior."
+        ),
+    )
     args = parser.parse_args()
     if args.batch_size != 1:
         parser.error("GLM-5.3 multimodal calibration requires --batch-size 1")
     if args.text_calibration_samples < 0:
         parser.error("--text-calibration-samples must be non-negative")
+    if args.async_save is None:
+        args.async_save = (
+            bool(args.expert_parallel_devices) and not args.checkpoint_progress
+        )
+    if args.checkpoint_progress and args.async_save:
+        parser.error("--async-save cannot be combined with --checkpoint-progress")
+    if args.expert_parallel_token_budget != "auto":
+        try:
+            args.expert_parallel_token_budget = int(args.expert_parallel_token_budget)
+        except ValueError:
+            parser.error("--expert-parallel-token-budget must be auto or an integer")
+        if args.expert_parallel_token_budget <= 0:
+            parser.error("--expert-parallel-token-budget must be positive")
 
     config = AutoConfig.from_pretrained(args.model_id, local_files_only=True)
     ignores = build_ignores(config)
@@ -283,9 +342,8 @@ def main() -> None:
         ),
     }
 
-    recipe = [
-        QuantizationModifier(config_groups=schemes, ignore=ignores),
-    ]
+    modifier_type = GPTQModifier if args.use_gptq_quantization else QuantizationModifier
+    recipe = [modifier_type(config_groups=schemes, ignore=ignores)]
 
     def model_factory(model_config):
         # GLM5 Next is registered as a vision-language model in Transformers;
@@ -316,7 +374,11 @@ def main() -> None:
         seed=args.seed,
         device=args.device,
         moe_calibrate_all_experts=args.moe_calibrate_all_experts,
+        expert_parallel_devices=args.expert_parallel_devices,
+        expert_parallel_token_budget=args.expert_parallel_token_budget,
         checkpoint_progress=args.checkpoint_progress,
+        async_save=args.async_save,
+        propagate_error=args.propagate_error,
         overwrite_output=args.overwrite_output,
         pack_to_int8=True,
     )
