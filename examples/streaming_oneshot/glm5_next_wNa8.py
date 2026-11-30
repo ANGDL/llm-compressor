@@ -36,7 +36,6 @@ For GPTQ with four expert-parallel owners::
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 from typing import Any
 
@@ -58,10 +57,10 @@ from llmcompressor.datasets import (
     build_calibration_messages,
     load_calibration_datasets,
 )
-from llmcompressor.modeling.glm5_next import attach_mtp_layer
+from llmcompressor.modeling.glm5_next import attach_mtp_layer, prepare_streaming_moe
 from llmcompressor.modifiers.gptq import GPTQModifier
 from llmcompressor.modifiers.quantization import QuantizationModifier
-from llmcompressor.streaming import streaming_oneshot
+from llmcompressor.streaming import WeightMap, streaming_oneshot
 
 
 def positive_int(value: str) -> int:
@@ -345,18 +344,19 @@ def main() -> None:
     modifier_type = GPTQModifier if args.use_gptq_quantization else QuantizationModifier
     recipe = [modifier_type(config_groups=schemes, ignore=ignores)]
 
+    text_config = config.get_text_config()
+    mtp_prefix = f"model.language_model.layers.{text_config.num_hidden_layers}."
+    has_mtp = getattr(text_config, "num_nextn_predict_layers", 0) and any(
+        name.startswith(mtp_prefix) for name in WeightMap.from_checkpoint(args.model_id)
+    )
+
     def model_factory(model_config):
         # GLM5 Next is registered as a vision-language model in Transformers;
         # AutoModelForCausalLM does not know this configuration class.
         model = AutoModelForImageTextToText.from_config(model_config)
-        text_config = getattr(model_config, "text_config", model_config)
-        mtp_count = getattr(text_config, "num_nextn_predict_layers", 0)
-        index_path = args.model_id / "model.safetensors.index.json"
-        if mtp_count and index_path.is_file():
-            index = json.loads(index_path.read_text(encoding="utf-8"))
-            prefix = f"model.language_model.layers.{text_config.num_hidden_layers}."
-            if any(name.startswith(prefix) for name in index.get("weight_map", {})):
-                attach_mtp_layer(model, str(args.model_id))
+        if has_mtp:
+            attach_mtp_layer(model)
+        prepare_streaming_moe(model)
         return model
 
     streaming_oneshot(

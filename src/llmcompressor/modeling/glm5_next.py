@@ -13,6 +13,7 @@ import json
 import os
 import re
 import types
+from threading import get_ident
 
 import torch
 from safetensors import safe_open
@@ -184,7 +185,7 @@ def _extended_text_config(config, layer_idx: int):
     )
     extended = copy.copy(text_config)
     for field, value in (
-        ("layer_types", "deepseek_sparse_attention"),
+        ("layer_types", "indexed_attention"),
         ("mlp_layer_types", "sparse"),
         ("indexer_types", "full"),
     ):
@@ -210,10 +211,17 @@ class Glm5NextMTPLayer(nn.Module):
 
     _no_split_modules = ["Glm5NextMTPLayer"]
 
-    def __init__(self, model, layer_idx: int, raw_tensors: dict[str, torch.Tensor]):
+    def __init__(
+        self,
+        model,
+        layer_idx: int,
+        raw_tensors: dict[str, torch.Tensor] | None = None,
+    ):
         super().__init__()
         _require_transformers_glm5()
-        if not any(name.startswith("self_attn.indexer.") for name in raw_tensors):
+        if raw_tensors is not None and not any(
+            name.startswith("self_attn.indexer.") for name in raw_tensors
+        ):
             raise ValueError(
                 "GLM-5.3 MTP requires its own full DSA indexer, but no "
                 "self_attn.indexer.* tensors were found in the checkpoint."
@@ -239,6 +247,8 @@ class Glm5NextMTPLayer(nn.Module):
         )
 
         self.to(device=reference.device, dtype=reference.dtype)
+        if raw_tensors is None:
+            return
         state_dict = {
             name: tensor.to(device=reference.device, dtype=reference.dtype)
             for name, tensor in _fuse_mtp_experts(raw_tensors).items()
@@ -254,14 +264,14 @@ class Glm5NextMTPLayer(nn.Module):
     def forward(
         self,
         previous_hidden_states: torch.Tensor,
-        input_ids: torch.Tensor | None,
-        embed_tokens: nn.Embedding,
+        input_ids: torch.Tensor | None = None,
+        embed_tokens: nn.Embedding | None = None,
         input_embeds: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if input_embeds is None:
-            if input_ids is None:
+            if input_ids is None or embed_tokens is None:
                 raise ValueError("GLM-5.3 MTP needs input_ids or input_embeds")
             input_embeds = embed_tokens(input_ids)
 
@@ -305,8 +315,34 @@ def _register_mtp_no_split_module(model: nn.Module) -> None:
         model._no_split_modules = [*no_split_modules, "Glm5NextMTPLayer"]
 
 
-def attach_mtp_layer(model, model_path: str) -> None:
-    """Attach and load ``model.language_model.layers.45`` for calibration."""
+def prepare_streaming_moe(model: nn.Module) -> None:
+    """Keep routed expert calls visible to FX in the GLM text and MTP layers."""
+
+    def forward(self, hidden_states):
+        residual = hidden_states
+        _, topk_weights, topk_indices = self.gate(hidden_states)
+        hidden_states = hidden_states.flatten(0, -2)
+        hidden_states = self.experts(hidden_states, topk_indices, topk_weights)
+        return hidden_states.reshape_as(residual) + self.shared_experts(residual)
+
+    for layer in model.model.language_model.layers:
+        if isinstance(layer.mlp, Glm5NextTextMoE):
+            layer.mlp.forward = types.MethodType(forward, layer.mlp)
+
+
+def _capture_text_inputs(language_model: nn.Module):
+    inputs = {}
+    caller_thread = get_ident()
+
+    def capture(module, args, kwargs):
+        if get_ident() == caller_thread:
+            inputs["inputs_embeds"] = kwargs["inputs_embeds"]
+
+    return inputs, language_model.register_forward_pre_hook(capture, with_kwargs=True)
+
+
+def attach_mtp_layer(model, model_path: str | None = None) -> None:
+    """Attach the calibration MTP layer and optionally load eager weights."""
     _require_transformers_glm5()
     text_config = model.config.get_text_config()
     mtp_count = getattr(text_config, "num_nextn_predict_layers", 1)
@@ -316,15 +352,15 @@ def attach_mtp_layer(model, model_path: str) -> None:
         )
 
     layer_idx = text_config.num_hidden_layers
-    prefix = f"model.language_model.layers.{layer_idx}"
-    raw = _load_mtp_tensors(model_path, prefix)
-    mtp_layer = Glm5NextMTPLayer(model, layer_idx, raw)
     language_model = model.model.language_model
     if len(language_model.layers) != layer_idx:
         raise ValueError(
             f"Expected {layer_idx} loaded GLM-5.3 text layers, "
             f"got {len(language_model.layers)}."
         )
+    prefix = f"model.language_model.layers.{layer_idx}"
+    raw = _load_mtp_tensors(model_path, prefix) if model_path is not None else None
+    mtp_layer = Glm5NextMTPLayer(model, layer_idx, raw)
     language_model.layers.append(mtp_layer)
     _register_mtp_no_split_module(model)
 
@@ -345,24 +381,30 @@ def attach_mtp_layer(model, model_path: str) -> None:
         mm_token_type_ids=None,
         logits_to_keep=0,
         cache_position=None,
+        mm_encoder_outputs=None,
         **kwargs,
     ):
-        outputs = self.model(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            past_key_values=past_key_values,
-            inputs_embeds=inputs_embeds,
-            use_cache=use_cache,
-            pixel_values=pixel_values,
-            pixel_values_videos=pixel_values_videos,
-            image_grid_thw=image_grid_thw,
-            video_grid_thw=video_grid_thw,
-            output_router_logits=output_router_logits,
-            mm_token_type_ids=mm_token_type_ids,
-            cache_position=cache_position,
-            **kwargs,
-        )
+        target_inputs, handle = _capture_text_inputs(self.model.language_model)
+        try:
+            outputs = self.model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                pixel_values=pixel_values,
+                pixel_values_videos=pixel_values_videos,
+                image_grid_thw=image_grid_thw,
+                video_grid_thw=video_grid_thw,
+                output_router_logits=output_router_logits,
+                mm_token_type_ids=mm_token_type_ids,
+                cache_position=cache_position,
+                mm_encoder_outputs=mm_encoder_outputs,
+                **kwargs,
+            )
+        finally:
+            handle.remove()
         hidden_states = outputs.last_hidden_state
         slice_indices = (
             slice(-logits_to_keep, None)
@@ -393,32 +435,27 @@ def attach_mtp_layer(model, model_path: str) -> None:
             position_ids = position_ids.unsqueeze(0)
 
         mtp_hidden_states = hidden_states[:, :-1, :]
-        mtp_position_ids = position_ids[:, 1:]
-        mtp_input_ids = input_ids[:, 1:] if input_ids is not None else None
-        mtp_input_embeds = inputs_embeds[:, 1:] if inputs_embeds is not None else None
+        mtp_position_ids = position_ids[..., :-1]
+        mtp_input_embeds = target_inputs["inputs_embeds"][:, 1:]
         if attention_mask is None:
             mtp_attention_mask = torch.ones(
                 mtp_hidden_states.shape[:2],
                 dtype=torch.bool,
-                device=mtp_hidden_states.device,
+                device=hidden_states.device,
             )
-        elif torch.is_tensor(attention_mask) and attention_mask.ndim == 2:
-            mtp_attention_mask = attention_mask[:, 1:].bool()
+        elif not isinstance(attention_mask, dict) and attention_mask.ndim == 2:
+            mtp_attention_mask = (
+                attention_mask[:, :-1].bool() & attention_mask[:, 1:].bool()
+            )
         else:
             raise ValueError(
                 "GLM-5.3 MTP calibration expects a 2D padding mask; the HF "
                 "KPool indexer builds its own causal sparse-attention mask."
             )
 
-        # Online vLLM keeps an initial position-0 placeholder and zeros its
-        # embedding in fused_eh_norm.  Offline teacher-forced calibration drops
-        # that unpaired slot instead: token t+1 is aligned with target hidden t,
-        # so this slice starts at position 1 for an ordinary text sequence.
         self.model.language_model.layers[self.config.text_config.num_hidden_layers](
             previous_hidden_states=mtp_hidden_states,
-            input_ids=mtp_input_ids,
             input_embeds=mtp_input_embeds,
-            embed_tokens=self.model.language_model.embed_tokens,
             attention_mask=mtp_attention_mask,
             position_ids=mtp_position_ids,
         )
@@ -447,4 +484,5 @@ except ImportError:  # pragma: no cover - imported only by the attach path
 __all__ = [
     "Glm5NextMTPLayer",
     "attach_mtp_layer",
+    "prepare_streaming_moe",
 ]

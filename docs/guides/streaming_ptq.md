@@ -842,6 +842,15 @@ The streaming GLM-5.3-Flash example in
 recipe with optional GPTQ (`--use-gptq-quantization`) and single-process expert
 parallelism (`--expert-parallel-devices`). Its EP token budget can be left at
 `auto` so capacities are derived from the available device memory.
+
+When the checkpoint contains a GLM-5.3 MTP layer under
+`model.language_model.layers.<num_hidden_layers>`, streaming loads its weights
+on demand and calibrates the selected attention and expert projections. The MTP
+forward pairs each backbone hidden state with the next token's fused input
+embedding, including image or video features, at the original backbone
+position. Offline calibration uses the pairs available in the sample. The
+generation-time draft cache and sampled continuation are outside this workflow.
+
 `load_calibration_datasets(..., text_preprocess=...)` allows a model-specific
 policy for supplementary text. Qwen uses it to trim whitespace and map
 unsupported or missing chat roles to `user` before cyclic pairing.

@@ -1,11 +1,27 @@
+from unittest.mock import Mock
+
+import pytest
 import torch
-from transformers.models.glm5_next.configuration_glm5_next import Glm5NextTextConfig
-from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextExperts
+from safetensors.torch import save_file
+from torch.utils.data import DataLoader
+from transformers.models.glm5_next.configuration_glm5_next import (
+    Glm5NextConfig,
+    Glm5NextTextConfig,
+)
+from transformers.models.glm5_next.modeling_glm5_next import (
+    Glm5NextForConditionalGeneration,
+    Glm5NextTextExperts,
+)
 
 import llmcompressor.modeling.glm5_next as glm5_next
 from llmcompressor.modeling.moe.context import moe_calibration_context
 from llmcompressor.modeling.moe.linear_experts import LinearExperts2D
 from llmcompressor.modeling.moe.linearize import linearize_moe
+from llmcompressor.modifiers.gptq import GPTQModifier
+from llmcompressor.modifiers.quantization import QuantizationModifier
+from llmcompressor.pipelines.sequential.helpers import trace_graph
+from llmcompressor.streaming import WeightMap, streaming_oneshot
+from llmcompressor.streaming.loading.target import build_meta_model
 
 
 class _Model(torch.nn.Module):
@@ -110,3 +126,159 @@ def test_force_fla_reference_kda_backend_replaces_fla_entrypoints(monkeypatch):
 
     assert callable(kda.chunk_kda)
     assert callable(kda.fused_recurrent_kda)
+
+
+@pytest.fixture
+def glm5_mtp_config():
+    return Glm5NextConfig(
+        image_token_id=3,
+        video_start_token_id=4,
+        video_end_token_id=5,
+        text_config=dict(
+            vocab_size=32,
+            pad_token_id=0,
+            hidden_size=16,
+            intermediate_size=32,
+            moe_intermediate_size=8,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            num_nextn_predict_layers=1,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            q_lora_rank=8,
+            kv_lora_rank=8,
+            qk_nope_head_dim=8,
+            v_head_dim=8,
+            index_head_dim=8,
+            index_n_heads=2,
+            index_topk=4,
+            index_kpool=2,
+            layer_types=["indexed_attention"],
+        ),
+        vision_config=dict(
+            depth=1,
+            hidden_size=16,
+            num_heads=2,
+            intermediate_size=32,
+            projection_intermediate_size=32,
+            out_hidden_size=16,
+            patch_size=2,
+            spatial_merge_size=2,
+            temporal_patch_size=1,
+        ),
+    )
+
+
+@pytest.fixture
+def glm5_image_batch():
+    return {
+        "input_ids": torch.tensor([[1, 3, 2, 6]]),
+        "attention_mask": torch.ones(1, 4, dtype=torch.long),
+        "pixel_values": torch.randn(4, 12),
+        "image_grid_thw": torch.tensor([[1, 2, 2]]),
+    }
+
+
+def _create_glm5_with_mtp(config):
+    model = Glm5NextForConditionalGeneration(config)
+    glm5_next.attach_mtp_layer(model)
+    glm5_next.prepare_streaming_moe(model)
+    return model
+
+
+@torch.no_grad()
+def test_glm5_mtp_uses_shifted_fused_embeddings(glm5_mtp_config, glm5_image_batch):
+    model = _create_glm5_with_mtp(glm5_mtp_config).eval()
+    layer = model.model.language_model.layers[1]
+    record = Mock(return_value=None)
+    target = Mock(return_value=None)
+    with (
+        model.model.language_model.register_forward_hook(target, with_kwargs=True),
+        layer.register_forward_pre_hook(record, with_kwargs=True),
+    ):
+        target_output = model(**glm5_image_batch, use_cache=False)
+
+    target_kwargs = target.call_args.args[2]
+    target_hidden = target.call_args.args[3].last_hidden_state
+    mtp_kwargs = record.call_args.args[2]
+    torch.testing.assert_close(
+        mtp_kwargs["input_embeds"], target_kwargs["inputs_embeds"][:, 1:]
+    )
+    placeholder_embeds = model.get_input_embeddings()(glm5_image_batch["input_ids"])
+    assert not torch.equal(mtp_kwargs["input_embeds"][:, 0], placeholder_embeds[:, 1])
+    torch.testing.assert_close(
+        mtp_kwargs["previous_hidden_states"], target_hidden[:, :-1]
+    )
+    torch.testing.assert_close(mtp_kwargs["position_ids"], torch.tensor([[0, 1, 2]]))
+    torch.testing.assert_close(target_output.logits, model.lm_head(target_hidden))
+
+
+def test_streaming_glm5_traces_multimodal_mtp_from_meta(
+    glm5_mtp_config, glm5_image_batch, monkeypatch
+):
+    read_weights = Mock(side_effect=AssertionError("unexpected eager weight read"))
+    monkeypatch.setattr(glm5_next, "_load_mtp_tensors", read_weights)
+    model = build_meta_model(
+        _create_glm5_with_mtp, glm5_mtp_config, keep_nonpersistent_buffers=True
+    ).eval()
+    mtp_path = "model.language_model.layers.1"
+    mtp = model.get_submodule(mtp_path)
+    assert all(parameter.is_meta for parameter in mtp.parameters())
+    graph, _ = trace_graph(
+        model,
+        glm5_image_batch,
+        ["model.language_model.layers.0", mtp_path],
+        [],
+    )
+    mtp_calls = [
+        node
+        for node in graph.graph.nodes
+        if node.op == "call_module" and node.target == mtp_path
+    ]
+    assert len(mtp_calls) == 1
+    read_weights.assert_not_called()
+
+
+@pytest.mark.parametrize("modifier", [QuantizationModifier, GPTQModifier])
+def test_streaming_glm5_exports_quantized_mtp(
+    glm5_mtp_config, glm5_image_batch, tmp_path, modifier
+):
+    model = _create_glm5_with_mtp(glm5_mtp_config).eval()
+    mtp_path = "model.language_model.layers.1"
+    mtp = model.get_submodule(mtp_path)
+    mtp.apply(model.model.language_model._init_weights)
+    linearize_moe(model)
+    checkpoint = tmp_path / "source"
+    checkpoint.mkdir()
+    glm5_mtp_config.save_pretrained(checkpoint)
+    save_file(model.state_dict(), checkpoint / "model.safetensors")
+    recipe = modifier(
+        targets=[
+            "model.language_model.layers.0.mlp.up_proj",
+            f"{mtp_path}.self_attn.o_proj",
+            *(
+                f"{mtp_path}.mlp.experts.0.{projection}_proj"
+                for projection in ("gate", "up", "down")
+            ),
+        ],
+        scheme="W8A8",
+        weight_observer="imatrix_mse",
+    )
+    output = streaming_oneshot(
+        model=checkpoint,
+        model_factory=_create_glm5_with_mtp,
+        model_config=glm5_mtp_config,
+        dataset=DataLoader([glm5_image_batch], batch_size=None),
+        dataset_fingerprint="a" * 64,
+        recipe=[recipe],
+        output_dir=tmp_path / "output",
+        device="cpu",
+        target_dtype=torch.float32,
+        num_calibration_samples=1,
+        moe_calibrate_all_experts=True,
+    )
+    weights = set(WeightMap.from_checkpoint(output))
+    assert f"{mtp_path}.self_attn.o_proj.weight_scale" in weights
+    assert f"{mtp_path}.mlp.experts.0.up_proj.weight_scale" in weights
+    assert f"{mtp_path}.eh_proj.weight" in weights
