@@ -76,9 +76,7 @@ def _preprocess_calibration(
     text_examples: list[dict[str, Any]],
     max_sequence_length: int,
 ) -> dict[str, Any]:
-    text_example = (
-        text_examples[index % len(text_examples)] if text_examples else None
-    )
+    text_example = text_examples[index % len(text_examples)] if text_examples else None
     messages = build_calibration_messages(
         example,
         text_example,
