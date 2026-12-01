@@ -18,6 +18,7 @@ from threading import get_ident
 import torch
 from safetensors import safe_open
 from torch import nn
+from torch.fx._symbolic_trace import is_fx_tracing
 
 from llmcompressor.utils.fusion_backend import (
     fusion_kda_adapter,
@@ -280,7 +281,11 @@ class Glm5NextMTPLayer(nn.Module):
         # -1, ...) shape is undefined for that case.  The result is discarded
         # by the calibration wrapper, so returning the aligned hidden states is
         # sufficient and keeps generation-style calls valid.
-        if input_embeds.shape[1] == 0:
+        # The empty-sequence guard is needed for eager one-token target
+        # passes, but ``shape[1] == 0`` is a data-dependent boolean during
+        # FX tracing. Keep tracing through the MTP layer so its targets stay
+        # visible to sequential/GPTQ target selection.
+        if not is_fx_tracing() and input_embeds.shape[1] == 0:
             return previous_hidden_states
 
         hidden_states = self.eh_proj(
