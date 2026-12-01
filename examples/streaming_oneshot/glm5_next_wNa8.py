@@ -5,6 +5,8 @@ routed experts are linearized by the frontend before recipe targets are resolved
 Routed expert projections use W4A8, while selected attention and dense/shared MLP
 projections use W8A8. RTN is used by default; pass
 ``--use-gptq-quantization`` to use GPTQ with the same target selection.
+``--no-use-imatrix`` switches the weight observer from ``imatrix_mse`` to
+plain ``mse`` for experiments that intentionally exclude imatrix.
 Routed experts can be distributed across multiple CUDA devices with
 ``--expert-parallel-devices``.
 KDA/indexer parameters, norms, embeddings, heads, and the visual branch remain
@@ -236,6 +238,15 @@ def main() -> None:
             "calibration-output reuse behavior."
         ),
     )
+    parser.add_argument(
+        "--use-imatrix",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Use the imatrix_mse weight observer. Disable with --no-use-imatrix "
+            "to run plain MSE/GPTQ without imatrix."
+        ),
+    )
     args = parser.parse_args()
     if args.batch_size != 1:
         parser.error("GLM-5.3 multimodal calibration requires --batch-size 1")
@@ -287,13 +298,14 @@ def main() -> None:
         collate_fn=data_collator,
     )
     scale_dtype = torch.float32 if args.use_float32_scale_dtype else None
+    weight_observer = "imatrix_mse" if args.use_imatrix else "mse"
     weights_args_4 = QuantizationArgs(
         num_bits=4,
         type=QuantizationType.INT,
         strategy=QuantizationStrategy.CHANNEL,
         symmetric=True,
         dynamic=False,
-        observer="imatrix_mse",
+        observer=weight_observer,
         scale_dtype=scale_dtype,
     )
     weights_args_8 = QuantizationArgs(
@@ -302,7 +314,7 @@ def main() -> None:
         strategy=QuantizationStrategy.CHANNEL,
         symmetric=True,
         dynamic=False,
-        observer="imatrix_mse",
+        observer=weight_observer,
         scale_dtype=scale_dtype,
     )
     activation_args = QuantizationArgs(
