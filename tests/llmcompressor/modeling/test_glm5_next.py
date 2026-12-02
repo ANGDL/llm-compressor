@@ -1,5 +1,6 @@
 import copy
 import types
+import weakref
 from unittest.mock import Mock
 
 import pytest
@@ -15,6 +16,7 @@ from transformers.models.glm5_next.modeling_glm5_next import (
     Glm5NextTextAttention,
     Glm5NextTextExperts,
     Glm5NextTextHyperConnection,
+    Glm5NextTextRMSNormGated,
 )
 
 import llmcompressor.modeling.glm5_next as glm5_next
@@ -26,7 +28,11 @@ from llmcompressor.modifiers.quantization import QuantizationModifier
 from llmcompressor.pipelines.sequential.helpers import trace_graph
 from llmcompressor.streaming import WeightMap, streaming_oneshot
 from llmcompressor.streaming.loading.target import build_meta_model
-from llmcompressor.utils.fusion_backend import native_kda_workspace_bytes
+from llmcompressor.streaming.parallel.expert import ExpertParallelPlan
+from llmcompressor.utils.fusion_backend import (
+    native_kda_workspace_bytes,
+    runtime_workspace_limit,
+)
 
 
 class _Model(torch.nn.Module):
@@ -161,8 +167,10 @@ def test_prepare_streaming_moe_marks_bounded_kda_runtime(
             )
             layer.self_attn.num_heads = 2
             layer.self_attn.head_dim = 4
+            layer.self_attn.o_norm = Glm5NextTextRMSNormGated(4)
             layer.mlp = torch.nn.Identity()
             self.model.language_model.layers = torch.nn.ModuleList([layer])
+            self.experts = torch.nn.ModuleList([torch.nn.Linear(4, 4)])
 
     monkeypatch.setattr(glm5_next, "_BOUND_KDA_BACKEND", "torch")
     model = Model()
@@ -181,6 +189,147 @@ def test_prepare_streaming_moe_marks_bounded_kda_runtime(
         2 * 4 * 4 * torch.float32.itemsize + native_kda_workspace_bytes(64, 2, 4, 4)
     )
     assert model.config._streaming_kda_backend == "torch"
+    norm = attention.o_norm
+    original_forward = norm._streaming_gated_norm_forward
+    glm5_next.prepare_streaming_moe(model)
+    assert norm._streaming_gated_norm_forward is original_forward
+    assert norm.forward.__func__ is glm5_next._windowed_gated_norm_forward
+    assert norm.estimate_streaming_runtime_bytes_per_token(()) == 8 * 4
+    plan = ExpertParallelPlan.from_model(model, ("experts.0",), ("cpu:0", "cpu:1"))
+    assert (
+        "model.language_model.layers.0.self_attn.o_norm",
+        "glm5-gated-rmsnorm-windowed-v1",
+    ) in plan.runtime_policies
+    assert plan.runtime_bytes(
+        model,
+        torch.device("cpu:0"),
+        num_tokens=7,
+        modules=(norm,),
+        module_groups=((norm,),),
+    ) == 7 * 8 * 4 + norm.estimate_streaming_runtime_fixed_bytes(())
+    norm._streaming_runtime_policy = "glm5-gated-rmsnorm-windowed-v2"
+    changed = ExpertParallelPlan.from_model(model, ("experts.0",), ("cpu:0", "cpu:1"))
+    assert changed.fingerprint != plan.fingerprint
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("batch_size", [1, 2])
+@torch.no_grad()
+def test_windowed_gated_norm_matches_full(monkeypatch, dtype, batch_size):
+    torch.manual_seed(19)
+    norm = Glm5NextTextRMSNormGated(8).to(dtype)
+    hidden_states = torch.randn(batch_size, 2, 11, 8, dtype=dtype).transpose(1, 2)
+    gate = torch.randn_like(hidden_states)
+    expected = norm(hidden_states, gate)
+    original_forward = norm.forward
+    calls = []
+
+    def recording_forward(hidden_states, gate):
+        calls.append(hidden_states.shape[1])
+        return original_forward(hidden_states, gate)
+
+    norm._streaming_gated_norm_forward = recording_forward
+    norm.forward = types.MethodType(glm5_next._windowed_gated_norm_forward, norm)
+    persistent = hidden_states.numel() * hidden_states.element_size()
+    per_token = glm5_next._gated_norm_workspace_bytes(
+        batch_size * 2 * 8, batch_size * 2, hidden_states.element_size()
+    )
+    with runtime_workspace_limit(persistent + 4 * per_token):
+        actual = norm(hidden_states, gate)
+
+    torch.testing.assert_close(actual, expected, rtol=2e-7, atol=1e-7)
+    assert actual.dtype == dtype
+    assert calls == [4, 4, 3]
+
+
+@torch.no_grad()
+def test_gated_norm_window_scales_with_shape_dtype_and_budget():
+    narrow = torch.zeros(1, 128, 2, 8, dtype=torch.bfloat16)
+    wide = torch.zeros(1, 128, 2, 16, dtype=torch.bfloat16)
+    full_precision = narrow.float()
+    batched = narrow.expand(2, -1, -1, -1)
+    budget = 16_000
+
+    def window(value, available=budget):
+        return glm5_next._gated_norm_window_tokens(value, available_bytes=available)
+
+    assert window(wide) < window(narrow)
+    assert window(full_precision) < window(narrow)
+    assert window(batched) < window(narrow)
+    assert window(narrow, budget * 2) > window(narrow)
+    assert window(narrow, 1) == 1
+    assert window(narrow, 1 << 30) == 128
+
+
+@torch.no_grad()
+def test_windowed_gated_norm_retries_and_releases_failed_state(monkeypatch):
+    norm = Glm5NextTextRMSNormGated(8)
+    hidden_states = torch.randn(1, 12, 2, 8)
+    gate = torch.randn_like(hidden_states)
+    expected = norm(hidden_states, gate)
+    original_forward = norm.forward
+    calls = []
+    outputs = []
+    failed_temporaries = []
+    original_empty_like = torch.empty_like
+
+    def recording_empty_like(value):
+        output = original_empty_like(value)
+        outputs.append(weakref.ref(output))
+        return output
+
+    def failing_forward(hidden_states, gate):
+        calls.append(hidden_states.shape[1])
+        if len(calls) == 2:
+            failed_temporary = hidden_states.float().clone()
+            failed_temporaries.append(weakref.ref(failed_temporary))
+            raise torch.OutOfMemoryError("simulated gated norm OOM")
+        if len(calls) == 3:
+            assert outputs[0]() is None
+            assert failed_temporaries[0]() is None
+        return original_forward(hidden_states, gate)
+
+    monkeypatch.setattr(torch, "empty_like", recording_empty_like)
+    norm._streaming_gated_norm_forward = failing_forward
+    norm.forward = types.MethodType(glm5_next._windowed_gated_norm_forward, norm)
+    persistent = hidden_states.numel() * hidden_states.element_size()
+    per_token = glm5_next._gated_norm_workspace_bytes(16, 2, 4)
+    with runtime_workspace_limit(persistent + 6 * per_token):
+        actual = norm(hidden_states, gate)
+
+    torch.testing.assert_close(actual, expected, rtol=2e-7, atol=1e-7)
+    assert calls == [6, 6, 3, 3, 3, 3]
+
+
+@torch.no_grad()
+def test_windowed_gated_norm_propagates_minimum_window_oom():
+    norm = Glm5NextTextRMSNormGated(8)
+    original_forward = Mock(side_effect=torch.OutOfMemoryError("minimum window"))
+    norm._streaming_gated_norm_forward = original_forward
+    norm.forward = types.MethodType(glm5_next._windowed_gated_norm_forward, norm)
+    hidden_states = torch.randn(1, 3, 2, 8)
+    with (
+        runtime_workspace_limit(1),
+        pytest.raises(torch.OutOfMemoryError, match="minimum window"),
+    ):
+        norm(hidden_states, hidden_states)
+    assert original_forward.call_count == 1
+
+
+@pytest.mark.parametrize("shape", [(1, 0, 2, 8), (3, 8), (1, 4, 2, 8)])
+@torch.no_grad()
+def test_windowed_gated_norm_preserves_original_fallback(shape):
+    norm = Glm5NextTextRMSNormGated(8)
+    hidden_states = torch.randn(shape)
+    gate = torch.randn(8)
+    expected = norm(hidden_states, gate)
+    original_forward = Mock(wraps=norm.forward)
+    norm._streaming_gated_norm_forward = original_forward
+    norm.forward = types.MethodType(glm5_next._windowed_gated_norm_forward, norm)
+    with runtime_workspace_limit(1):
+        actual = norm(hidden_states, gate)
+    torch.testing.assert_close(actual, expected)
+    assert original_forward.call_count == 1
 
 
 def _tiny_dsa_config():
