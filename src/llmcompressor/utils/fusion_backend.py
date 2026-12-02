@@ -150,13 +150,20 @@ def native_kda_workspace_bytes(
         * (5 * key_dim + 3 * value_dim + 1)
         * fp32_bytes
     )
-    decay_mask = (
-        batch_size * chunks * num_heads * chunk_size * chunk_size * key_dim * fp32_bytes
+    decay_intermediates = (
+        4
+        * batch_size
+        * chunks
+        * num_heads
+        * chunk_size
+        * chunk_size
+        * key_dim
+        * fp32_bytes
     )
     attention_matrices = (
         2 * batch_size * chunks * num_heads * chunk_size * chunk_size * fp32_bytes
     )
-    return token_vectors + decay_mask + attention_matrices
+    return token_vectors + decay_intermediates + attention_matrices
 
 
 def _configured_kda_window_tokens(chunk_size: int) -> int | None:
@@ -196,7 +203,7 @@ def _native_kda_window_tokens(
         batch_size=query.shape[0],
         chunk_size=chunk_size,
     )
-    chunks = max(1, available_bytes // per_chunk)
+    chunks = max(1, available_bytes // per_chunk - 1)
     return min(query.shape[1], chunks * chunk_size)
 
 
@@ -271,6 +278,18 @@ def windowed_native_kda_adapter(function):
             dtype=query.dtype,
             device=query.device,
         )
+        initial_runtime_state = (
+            torch.zeros(
+                query.shape[0],
+                query.shape[2],
+                query.shape[3],
+                value.shape[3],
+                dtype=torch.float32,
+                device=query.device,
+            )
+            if initial_state is None
+            else initial_state.to(device=query.device, dtype=torch.float32)
+        )
         if configured_window is None:
             available = _allocatable_device_bytes(query)
             if available is None:
@@ -286,20 +305,8 @@ def windowed_native_kda_adapter(function):
         else:
             window_tokens = min(sequence_length, configured_window)
 
-        original_state = initial_state
         while True:
-            state = (
-                torch.zeros(
-                    query.shape[0],
-                    query.shape[2],
-                    query.shape[3],
-                    value.shape[3],
-                    dtype=torch.float32,
-                    device=query.device,
-                )
-                if original_state is None
-                else original_state.to(device=query.device, dtype=torch.float32)
-            )
+            state = initial_runtime_state
             chunk_output = None
             try:
                 for start in range(0, sequence_length, window_tokens):
