@@ -1093,6 +1093,13 @@ can inspect them. Weight and activation observers and quantization calibration
 hooks are deferred until the current working set is installed. Streaming calls
 the shared `QuantizationMixin.start_layerwise_calibration()` used by upstream
 layerwise decompression, including scoped fused observers and scale dtype setup.
+Weight observers always use the module scheme's `weights` arguments, while
+activation observers use `input_activations` or `output_activations`. Each
+observer owns a deep copy of those arguments because MSE and iMatrix range
+searches temporarily patch the quantization strategy while evaluating
+candidates. Isolating that mutable search state prevents concurrent EP owner
+updates from exposing a temporary token strategy to another module's weight
+observer.
 GPTQ keeps its own Hessian hooks and update implementation.
 
 After all modifiers finish `sequential_epoch_end`, the shared

@@ -51,7 +51,9 @@ class Observer(InternalModule, RegistryMixin):
     ):
         super().__init__()
         self.base_name = base_name
-        self.args = args
+        # Search observers temporarily patch strategy while owner updates may run
+        # concurrently, so each observer must own independent mutable arguments.
+        self.args = args.model_copy(deep=True)
 
         self.args.observer_kwargs = self.args.observer_kwargs or {}
         self.args.observer_kwargs.update(observer_kwargs)
@@ -106,9 +108,9 @@ class Observer(InternalModule, RegistryMixin):
 
         :return: dict with keys "scale", "zero_point", and "global_scale"
         """
-        assert (
-            self.has_statistics
-        ), "No statistics available. Call observer(value) first."
+        assert self.has_statistics, (
+            "No statistics available. Call observer(value) first."
+        )
 
         validate_scale_dtype(self.args.scale_dtype, self.min_vals.dtype)
 
@@ -193,9 +195,9 @@ class Observer(InternalModule, RegistryMixin):
 
         :return: dict mapping each stats attr name to its tensor
         """
-        assert (
-            self.has_statistics
-        ), "No statistics available. Call observer(value) first."
+        assert self.has_statistics, (
+            "No statistics available. Call observer(value) first."
+        )
         return {attr: getattr(self, attr) for attr in self._stats_attrs}
 
     def attach(self, module: torch.nn.Module) -> None:

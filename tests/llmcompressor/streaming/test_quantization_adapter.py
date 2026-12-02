@@ -179,17 +179,26 @@ def test_rtn_owner_updates_match_serial_weights_and_qparams(
         torch.testing.assert_close(actual[name], expected_value, msg=name)
 
 
-@pytest.mark.parametrize("state_name", ["weight_observer", "input_scale"])
+@pytest.mark.parametrize(
+    "state_name",
+    ["weight_observer", "weight_observer.args", "input_scale"],
+)
 def test_window_adapter_rejects_quantization_state_shared_across_owners(state_name):
     modules = [nn.Linear(4, 4), nn.Linear(4, 4)]
-    shared = nn.Identity() if state_name.endswith("observer") else torch.ones(1)
-    for module in modules:
-        setattr(module, state_name, shared)
+    if state_name == "weight_observer.args":
+        shared = object()
+        for module in modules:
+            module.weight_observer = nn.Identity()
+            module.weight_observer.args = shared
+    else:
+        shared = nn.Identity() if state_name.endswith("observer") else torch.ones(1)
+        for module in modules:
+            setattr(module, state_name, shared)
     groups = tuple(
         OwnerModuleGroup(torch.device(f"cpu:{index}"), (module,))
         for index, module in enumerate(modules)
     )
-    with pytest.raises(ModifierContractError, match=state_name):
+    with pytest.raises(ModifierContractError, match=state_name.replace(".", r"\.")):
         get_modifier_memory_adapter(_quantizer()).validate_owner_groups(groups)
 
 

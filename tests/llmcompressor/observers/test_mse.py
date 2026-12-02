@@ -12,6 +12,7 @@ from compressed_tensors.utils.impl_backend import ImplBackend
 from compressed_tensors.utils.triton import tl, triton
 
 from llmcompressor.observers import MovingAverageMSEObserver, Observer
+from llmcompressor.observers import grid_search as grid_search_module
 from llmcompressor.observers.helpers import flatten_for_calibration
 from llmcompressor.observers.mse import MemorylessMSEObserver, NVFP4ExpandedMSEObserver
 from llmcompressor.utils.triton_utils import quantize_dequantize
@@ -68,6 +69,55 @@ def test_mse_observer_symmetric_scale_range():
     # if symmetric, max symmetric_range = abs(-128) / 255
     assert round(scale.item(), 4) <= 1.0039
     assert round(zero_point.item(), 4) == 0
+
+
+def test_mse_observers_isolate_temporary_strategy_patch(monkeypatch):
+    weights = QuantizationArgs(
+        num_bits=4,
+        strategy=QuantizationStrategy.CHANNEL,
+        symmetric=True,
+        observer="memoryless_mse",
+        observer_kwargs={
+            "grid": 1.0,
+            "maxshrink": 1.0,
+            "patience": 0,
+        },
+    )
+    first = Observer.load_from_registry(
+        weights.observer,
+        base_name="weight",
+        args=weights,
+    )
+    second = Observer.load_from_registry(
+        weights.observer,
+        base_name="weight",
+        args=weights,
+    )
+    original_fake_quantize = grid_search_module.fake_quantize
+    observed_second = False
+
+    def observe_second_during_fake_quant(*args, **kwargs):
+        nonlocal observed_second
+        if not observed_second:
+            observed_second = True
+            second(torch.randn(4, 4))
+        return original_fake_quantize(*args, **kwargs)
+
+    monkeypatch.setattr(
+        grid_search_module,
+        "fake_quantize",
+        observe_second_during_fake_quant,
+    )
+
+    first(torch.randn(4, 4))
+
+    assert observed_second
+    assert first.args is not second.args
+    assert first.args is not weights
+    assert second.args is not weights
+    assert first.args.strategy == QuantizationStrategy.CHANNEL
+    assert second.args.strategy == QuantizationStrategy.CHANNEL
+    assert weights.strategy == QuantizationStrategy.CHANNEL
 
 
 def test_mse_fp4():

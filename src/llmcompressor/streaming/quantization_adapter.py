@@ -63,6 +63,17 @@ class QuantizationWindowAdapter:
                                 f"Quantization state {name!r} is shared between "
                                 f"owners {previous} and {group.owner}"
                             )
+                    observer = getattr(module, f"{base_name}_observer", None)
+                    observer_args = getattr(observer, "args", None)
+                    if observer_args is None:
+                        continue
+                    name = f"{base_name}_observer.args"
+                    previous = state_owners.setdefault(id(observer_args), group.owner)
+                    if previous != group.owner:
+                        raise ModifierContractError(
+                            f"Quantization state {name!r} is shared between "
+                            f"owners {previous} and {group.owner}"
+                        )
 
     def _remove_window_hooks(self, handles: set[RemovableHandle]) -> None:
         self.modifier.remove_hooks(handles)
