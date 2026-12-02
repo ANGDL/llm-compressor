@@ -1,3 +1,5 @@
+import inspect
+
 import torch
 
 from llmcompressor.utils.fusion_backend import (
@@ -54,3 +56,40 @@ def test_windowed_native_kda_preserves_state_and_outputs(monkeypatch):
     torch.testing.assert_close(output, expected)
     torch.testing.assert_close(state, second_state)
     assert calls == [64, 64]
+
+
+def test_windowed_native_kda_matches_transformers_reference(monkeypatch):
+    from transformers.models.glm5_next.modeling_glm5_next import (
+        chunk_kimi_delta_attention,
+    )
+
+    torch.manual_seed(7)
+    native = inspect.unwrap(chunk_kimi_delta_attention)
+    query = torch.randn(1, 128, 2, 4)
+    key = torch.randn_like(query)
+    value = torch.randn_like(query)
+    gate = -torch.rand_like(query)
+    beta = torch.rand(1, 128, 2)
+
+    expected, expected_state = native(
+        query,
+        key,
+        value,
+        gate,
+        beta,
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=True,
+    )
+    monkeypatch.setenv(KDA_WINDOW_TOKENS_ENV, "64")
+    actual, actual_state = windowed_native_kda_adapter(native)(
+        query,
+        key,
+        value,
+        gate,
+        beta,
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=True,
+    )
+
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(actual_state, expected_state, atol=1e-5, rtol=1e-5)

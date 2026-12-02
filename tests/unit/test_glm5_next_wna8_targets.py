@@ -7,6 +7,8 @@ import torch
 from compressed_tensors.utils.match import match_name, match_named_modules
 from transformers import PretrainedConfig
 
+from llmcompressor.utils.fusion_backend import native_kda_workspace_bytes
+
 SCRIPT_PATH = Path(__file__).parents[2] / "examples/multimodal_vision/glm5_next_wNa8.py"
 STREAMING_SCRIPT_PATH = (
     Path(__file__).parents[2] / "examples/streaming_oneshot/glm5_next_wNa8.py"
@@ -77,7 +79,12 @@ def _load_script_namespace(script_path: Path = SCRIPT_PATH) -> dict:
         ):
             body.append(node)
 
-    namespace = {"re": re, "torch": torch, "match_name": match_name}
+    namespace = {
+        "re": re,
+        "torch": torch,
+        "match_name": match_name,
+        "native_kda_workspace_bytes": native_kda_workspace_bytes,
+    }
     exec(
         compile(ast.Module(body=body, type_ignores=[]), str(script_path), "exec"),
         namespace,
