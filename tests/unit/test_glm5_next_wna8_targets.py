@@ -15,6 +15,8 @@ STREAMING_SCRIPT_PATH = (
 # Keep in sync with the example's own constants via the AST loader below.
 WANTED_NAMES = {
     "_config_value",
+    "_native_kda_runtime_bytes",
+    "_resolve_kda_backend",
     "build_ignores",
     "_glm5_next_runtime_name_aliases",
     "_runtime_portable_pattern",
@@ -136,6 +138,57 @@ def test_streaming_kda_ignores_accept_unwrapped_text_config(as_dict):
         config = PretrainedConfig(**config)
     ignores = _load_script_namespace(STREAMING_SCRIPT_PATH)["build_ignores"](config)
     assert ignores[0] == r"re:.*\.layers\.(?:0|2)\.self_attn(?:\..*)?$"
+
+
+@pytest.mark.unit
+def test_streaming_kda_backend_adapts_to_sequence_workspace():
+    namespace = _load_script_namespace(STREAMING_SCRIPT_PATH)
+    estimate = namespace["_native_kda_runtime_bytes"]
+    resolve = namespace["_resolve_kda_backend"]
+    config = {"text_config": {"linear_attn_config": {"num_heads": 64, "head_dim": 128}}}
+    short = estimate(config, 8192)
+    long = estimate(config, 200_000)
+    usable = 90 * 2**30
+
+    assert short < usable < long
+    assert (
+        resolve(
+            "auto",
+            required_bytes=short,
+            usable_bytes=usable,
+            fusion_available=False,
+            fla_available=False,
+        )
+        == "auto"
+    )
+    assert (
+        resolve(
+            "auto",
+            required_bytes=long,
+            usable_bytes=usable,
+            fusion_available=False,
+            fla_available=True,
+        )
+        == "torch"
+    )
+    assert (
+        resolve(
+            "auto",
+            required_bytes=long,
+            usable_bytes=usable,
+            fusion_available=True,
+            fla_available=True,
+        )
+        == "fusion"
+    )
+    with pytest.raises(RuntimeError, match="state-preserving torch window"):
+        resolve(
+            "default",
+            required_bytes=long,
+            usable_bytes=usable,
+            fusion_available=False,
+            fla_available=True,
+        )
 
 
 @pytest.mark.unit

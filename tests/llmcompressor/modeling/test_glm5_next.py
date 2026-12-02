@@ -22,6 +22,7 @@ from llmcompressor.modifiers.quantization import QuantizationModifier
 from llmcompressor.pipelines.sequential.helpers import trace_graph
 from llmcompressor.streaming import WeightMap, streaming_oneshot
 from llmcompressor.streaming.loading.target import build_meta_model
+from llmcompressor.utils.fusion_backend import native_kda_workspace_bytes
 
 
 class _Model(torch.nn.Module):
@@ -126,6 +127,49 @@ def test_force_fla_reference_kda_backend_replaces_fla_entrypoints(monkeypatch):
 
     assert callable(kda.chunk_kda)
     assert callable(kda.fused_recurrent_kda)
+
+
+def test_prepare_streaming_moe_marks_bounded_kda_runtime(monkeypatch):
+    class Config:
+        linear_attn_config = type("LinearConfig", (), {"kda_layers": [0]})()
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = type(
+                "RootConfig",
+                (),
+                {"get_text_config": lambda self: Config()},
+            )()
+            self.model = torch.nn.Module()
+            self.model.language_model = torch.nn.Module()
+            layer = torch.nn.Module()
+            layer.self_attn = torch.nn.Sequential(
+                torch.nn.Linear(4, 8, bias=False),
+                torch.nn.Linear(8, 4, bias=False),
+            )
+            layer.self_attn.num_heads = 2
+            layer.self_attn.head_dim = 4
+            layer.mlp = torch.nn.Identity()
+            self.model.language_model.layers = torch.nn.ModuleList([layer])
+
+    monkeypatch.setattr(glm5_next, "_BOUND_KDA_BACKEND", "torch")
+    model = Model()
+    glm5_next.prepare_streaming_moe(model)
+    attention = model.model.language_model.layers[0].self_attn
+
+    assert attention._streaming_runtime_policy == "glm5-kda-windowed-native-v1"
+    assert attention.estimate_streaming_runtime_bytes_per_token(
+        tuple(
+            module
+            for module in attention.modules()
+            if isinstance(module, torch.nn.Linear)
+        )
+    ) == 8 * (4 + 8)
+    assert attention.estimate_streaming_runtime_fixed_bytes(()) == (
+        2 * 4 * 4 * torch.float32.itemsize + native_kda_workspace_bytes(64, 2, 4, 4)
+    )
+    assert model.config._streaming_kda_backend == "torch"
 
 
 @pytest.fixture

@@ -24,6 +24,25 @@ The legacy value `triton` is accepted as an alias for `fla`. The open-source
 repository intentionally contains no deployment library names or vendor ABI
 symbols.
 
+The GLM-5.3 streaming example performs an additional long-sequence check before
+importing the model implementation. It estimates the native chunk KDA workspace
+from the configured head shape and sequence length. If the full native call
+cannot fit, `auto` selects `fusion` when a provider is available and otherwise
+uses the `torch` backend with state-preserving token windows.
+
+The native window size is not a model-independent token constant. At each KDA
+call it uses the live allocator headroom and the native decay-mask workspace
+formula for that batch, head count, key dimension, and value dimension. If the
+estimate is still too optimistic because of fragmentation, the call retries
+with half as many aligned chunks. `LLMCOMPRESSOR_KDA_WINDOW_TOKENS` remains an
+optional ceiling for reproducible experiments.
+
+Explicit `fla` selection is separate from compressed-tensors kernel selection:
+the example keeps `CT_ENFORCE_EAGER=1` when it enables FLA only for KDA. Import
+success does not prove that a Triton kernel can compile on a particular device;
+hardware-specific compiler failures remain explicit instead of being treated
+as an automatic fallback.
+
 ## Known Precision Risk
 
 The optional `fusion` provider is not part of the FLA-reference parity claim.

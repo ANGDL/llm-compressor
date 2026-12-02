@@ -38,6 +38,7 @@ For GPTQ with four expert-parallel owners::
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 from typing import Any
 
@@ -59,10 +60,14 @@ from llmcompressor.datasets import (
     build_calibration_messages,
     load_calibration_datasets,
 )
-from llmcompressor.modeling.glm5_next import attach_mtp_layer, prepare_streaming_moe
 from llmcompressor.modifiers.gptq import GPTQModifier
 from llmcompressor.modifiers.quantization import QuantizationModifier
 from llmcompressor.streaming import WeightMap, streaming_oneshot
+from llmcompressor.utils.fusion_backend import (
+    KDA_WINDOW_TOKENS_ENV,
+    load_fusion_provider,
+    native_kda_workspace_bytes,
+)
 
 
 def positive_int(value: str) -> int:
@@ -130,6 +135,81 @@ def _config_value(config, key):
     return getattr(config, key, None)
 
 
+def _native_kda_runtime_bytes(config, sequence_length: int) -> int:
+    text_config = _config_value(config, "text_config") or config
+    linear_config = _config_value(text_config, "linear_attn_config")
+    num_heads = _config_value(linear_config, "num_heads")
+    head_dim = _config_value(linear_config, "head_dim")
+    if not isinstance(num_heads, int) or not isinstance(head_dim, int):
+        raise ValueError("GLM-5.3 KDA config must define num_heads and head_dim")
+    return native_kda_workspace_bytes(
+        sequence_length,
+        num_heads,
+        head_dim,
+        head_dim,
+    )
+
+
+def _resolve_kda_backend(
+    requested: str,
+    *,
+    required_bytes: int,
+    usable_bytes: int | None,
+    fusion_available: bool,
+    fla_available: bool,
+) -> str:
+    oversized = usable_bytes is not None and required_bytes > usable_bytes
+    if requested == "auto" and not oversized:
+        return "auto"
+    if requested == "auto":
+        if fusion_available:
+            return "fusion"
+        return "torch"
+    if oversized and requested not in {"fusion", "fla", "torch"}:
+        raise RuntimeError(
+            f"KDA backend {requested!r} has an estimated "
+            f"{required_bytes / 2**30:.2f} GiB runtime working set, exceeding "
+            f"the available {usable_bytes / 2**30:.2f} GiB; use fusion, fla, "
+            "or the state-preserving torch window backend"
+        )
+    if requested == "fusion" and not fusion_available:
+        raise RuntimeError("KDA backend 'fusion' is unavailable")
+    if requested == "fla" and not fla_available:
+        raise RuntimeError("KDA backend 'fla' is unavailable")
+    return requested
+
+
+def _fla_kda_available() -> bool:
+    try:
+        from fla.ops.kda import chunk_kda, fused_recurrent_kda
+    except Exception:
+        return False
+    return callable(chunk_kda) and callable(fused_recurrent_kda)
+
+
+def _configure_kda_backend(config, args) -> tuple[str, int, int | None]:
+    required = _native_kda_runtime_bytes(config, args.max_sequence_length)
+    device = torch.device(args.device)
+    usable = None
+    if device.type == "cuda" and torch.cuda.is_available():
+        free = int(torch.cuda.mem_get_info(device)[0])
+        usable = free
+    resolved = _resolve_kda_backend(
+        args.kda_backend,
+        required_bytes=required,
+        usable_bytes=usable,
+        fusion_available=load_fusion_provider() is not None,
+        fla_available=_fla_kda_available(),
+    )
+    os.environ["LLMCOMPRESSOR_KDA_BACKEND"] = resolved
+    if args.kda_window_tokens is not None:
+        os.environ[KDA_WINDOW_TOKENS_ENV] = str(args.kda_window_tokens)
+    if resolved == "fla":
+        os.environ["LLMCOMPRESSOR_DISABLE_TRITON"] = "0"
+        os.environ["CT_ENFORCE_EAGER"] = "1"
+    return resolved, required, usable
+
+
 def build_ignores(config) -> list[str]:
     """Modules excluded from mixed W4A8/W8A8 quantization."""
     text_config = _config_value(config, "text_config")
@@ -179,6 +259,24 @@ def main() -> None:
     parser.add_argument("--work-dir", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument(
+        "--kda-backend",
+        choices=("auto", "default", "fusion", "fla", "torch", "fla_reference"),
+        default="auto",
+        help=(
+            "KDA execution backend. Auto selects a bounded backend when the "
+            "native chunk workspace exceeds current device headroom."
+        ),
+    )
+    parser.add_argument(
+        "--kda-window-tokens",
+        type=positive_int,
+        default=None,
+        help=(
+            "Optional ceiling for state-preserving native KDA windows. The "
+            "default derives the window from live device memory."
+        ),
+    )
     parser.add_argument(
         "--expert-parallel-devices",
         nargs="+",
@@ -267,6 +365,19 @@ def main() -> None:
             parser.error("--expert-parallel-token-budget must be positive")
 
     config = AutoConfig.from_pretrained(args.model_id, local_files_only=True)
+    kda_backend, kda_required, kda_usable = _configure_kda_backend(config, args)
+    if kda_backend != args.kda_backend:
+        print(
+            "Selected KDA backend "
+            f"{kda_backend!r}: native estimate={kda_required / 2**30:.2f} GiB, "
+            "usable="
+            + (f"{kda_usable / 2**30:.2f} GiB" if kda_usable is not None else "unknown")
+        )
+    from llmcompressor.modeling.glm5_next import (
+        attach_mtp_layer,
+        prepare_streaming_moe,
+    )
+
     ignores = build_ignores(config)
     processor = AutoProcessor.from_pretrained(
         args.model_id,

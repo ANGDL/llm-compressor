@@ -585,6 +585,14 @@ modifier update, propagation, checkpoint transaction, and output shard
 boundaries. AutoRound remains single target because it independently tunes one
 decoder block at a time.
 
+Expert-parallel runtime admission is evaluated per FX operation and takes the
+peak across operations that execute sequentially. A declared runtime policy can
+report both fixed workspace and bytes that scale with the admitted token count;
+this distinction is required for stateful kernels that execute a bounded token
+window. Undeclared modules retain the conservative sum of their Linear
+input/output workspaces. The policy name is part of the EP run fingerprint, so
+changing a backend or its admission model requires a new work directory.
+
 Expert-parallel recipes containing only `GPTQModifier` or
 `QuantizationModifier` use owner-local modifier updates. Each owner updates its
 own observers and quantization parameters concurrently; RTN with an iMatrix
@@ -841,7 +849,16 @@ The streaming GLM-5.3-Flash example in
 `examples/streaming_oneshot/glm5_next_wNa8.py` supports the same mixed W4A8
 recipe with optional GPTQ (`--use-gptq-quantization`) and single-process expert
 parallelism (`--expert-parallel-devices`). Its EP token budget can be left at
-`auto` so capacities are derived from the available device memory.
+`auto` so capacities are derived from the available device memory. The example
+also estimates the native GLM KDA chunk workspace from sequence length, head
+count, and head size. When the full native workspace cannot fit,
+`--kda-backend auto` selects an available `fusion` provider or the
+state-preserving `torch` window backend before the GLM module is imported. The
+native window is derived again at execution time from live device headroom and
+the actual query/value shape, with aligned OOM backoff. This prevents the
+Transformers reference path from materializing a multi-hundred-GiB decay mask
+without imposing one token threshold on every model. Use
+`--kda-window-tokens` only when a reproducible manual ceiling is required.
 
 When the checkpoint contains a GLM-5.3 MTP layer under
 `model.language_model.layers.<num_hidden_layers>`, streaming loads its weights

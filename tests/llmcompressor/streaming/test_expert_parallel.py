@@ -198,6 +198,38 @@ def test_placement_balances_expert_bytes_with_stable_ties():
     assert dict(plan.expert_bytes)["experts.0"] > dict(plan.expert_bytes)["experts.3"]
 
 
+def test_runtime_admission_uses_fx_group_peak_and_declared_policy():
+    model = _MoE(2)
+    model.runtime = nn.Module()
+    model.runtime.q = nn.Linear(4, 8, bias=False)
+    model.runtime.k = nn.Linear(4, 8, bias=False)
+    model.tail = nn.Linear(8, 4, bias=False)
+
+    def estimate(modules):
+        return 4 * sum(module.out_features for module in modules)
+
+    model.runtime._streaming_runtime_policy = "bounded-test-v1"
+    model.runtime.estimate_streaming_runtime_bytes_per_token = estimate
+    model.runtime.estimate_streaming_runtime_fixed_bytes = lambda _modules: 100
+    plan = ExpertParallelPlan.from_model(model, _targets(model), ("cpu:0", "cpu:1"))
+    runtime_group = tuple(model.runtime.modules())
+
+    runtime = plan.runtime_bytes(
+        model,
+        torch.device("cpu:0"),
+        num_tokens=2,
+        modules=(*runtime_group, model.tail),
+        module_groups=(runtime_group, (model.tail,)),
+        boundary_bytes_per_token=7,
+    )
+
+    assert runtime == 2 * 7 + max(100 + 2 * 4 * (8 + 8), 2 * 8 * (8 + 4))
+    assert plan.runtime_policies == (("runtime", "bounded-test-v1"),)
+    assert plan.to_dict()["runtime_policies"] == [
+        {"module": "runtime", "policy": "bounded-test-v1"}
+    ]
+
+
 def test_external_adapter_collection_can_drive_plan_and_proxy_ids():
     model = _MoE(4)
 

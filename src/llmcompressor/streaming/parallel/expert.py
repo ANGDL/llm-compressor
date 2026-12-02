@@ -8,6 +8,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from math import prod
+from numbers import Integral
 from time import perf_counter
 from typing import Any
 
@@ -99,8 +100,12 @@ class ExpertParallelPlan:
     adapters: tuple[Any, ...] = ()
     placement_policy: str = "storage-v1"
     route_profile_fingerprint: str = ""
+    runtime_policies: tuple[tuple[str, str], ...] = ()
     _owners: dict[str, int] = field(init=False, repr=False)
     _module_experts: dict[nn.Module, str] = field(default_factory=dict, repr=False)
+    _module_runtime_roots: dict[nn.Module, nn.Module] = field(
+        default_factory=dict, repr=False
+    )
     backend = "single-process-expert-parallel-v1"
 
     def __post_init__(self):
@@ -251,6 +256,28 @@ class ExpertParallelPlan:
                     raise ValueError(
                         f"State in {name!r} is shared across expert owners"
                     )
+        runtime_policies = []
+        for name, module in model.named_modules():
+            estimate_per_token = getattr(
+                module, "estimate_streaming_runtime_bytes_per_token", None
+            )
+            estimate_fixed = getattr(
+                module, "estimate_streaming_runtime_fixed_bytes", None
+            )
+            if not callable(estimate_per_token) and not callable(estimate_fixed):
+                continue
+            policy = str(
+                getattr(
+                    module,
+                    "_streaming_runtime_policy",
+                    f"{type(module).__module__}.{type(module).__qualname__}",
+                )
+            )
+            runtime_policies.append((name, policy))
+            for child in module.modules():
+                if isinstance(child, nn.Linear):
+                    plan._module_runtime_roots[child] = module
+        plan.runtime_policies = tuple(runtime_policies)
         return plan
 
     @classmethod
@@ -390,6 +417,10 @@ class ExpertParallelPlan:
             "expert_bytes": [list(item) for item in self.expert_bytes],
             "placement_policy": self.placement_policy,
             "route_profile_fingerprint": self.route_profile_fingerprint,
+            "runtime_policies": [
+                {"module": name, "policy": policy}
+                for name, policy in self.runtime_policies
+            ],
         }
 
     @property
@@ -412,25 +443,57 @@ class ExpertParallelPlan:
             phase=phase,
         )
 
-    def runtime_bytes_per_token(
+    def runtime_bytes(
         self,
         model: nn.Module,
         device: torch.device,
         *,
+        num_tokens: int,
         modules: Sequence[nn.Module] = (),
+        module_groups: Sequence[Sequence[nn.Module]] | None = None,
         boundary_bytes_per_token: int = 0,
     ) -> int:
-        """Estimate owner runtime storage from the current target's Linear shapes."""
+        """Estimate peak owner runtime bytes at a concrete token capacity."""
 
         resolved = torch.device(device)
-        total = boundary_bytes_per_token if resolved == self.devices[0] else 0
-        resident = set(modules) if modules else set(self.module_devices)
+        if num_tokens < 0:
+            raise ValueError("num_tokens must be non-negative")
+        resident = tuple(dict.fromkeys(modules or self.module_devices))
+        groups = (
+            (resident,)
+            if module_groups is None
+            else tuple(tuple(dict.fromkeys(group)) for group in module_groups if group)
+        )
+        covered = {module for group in groups for module in group}
+        common = tuple(module for module in resident if module not in covered)
+        if common:
+            groups = tuple((*common, *group) for group in groups) or (common,)
+        peak = max(
+            (
+                self._runtime_group_bytes(group, resolved, num_tokens)
+                for group in groups
+            ),
+            default=0,
+        )
+        boundary = (
+            boundary_bytes_per_token * num_tokens if resolved == self.devices[0] else 0
+        )
+        return max(1, boundary + peak)
+
+    def _runtime_group_bytes(self, modules, device, num_tokens):
+        fixed = 0
+        per_token = 0
         expert_costs: dict[str, int] = {}
-        for module in resident:
+        runtime_groups: dict[nn.Module, list[nn.Linear]] = {}
+        for module in modules:
             if (
                 not isinstance(module, nn.Linear)
-                or self.module_devices.get(module) != resolved
+                or self.module_devices.get(module) != device
             ):
+                continue
+            runtime_root = self._module_runtime_roots.get(module)
+            if runtime_root is not None:
+                runtime_groups.setdefault(runtime_root, []).append(module)
                 continue
             weight = getattr(module, "weight", None)
             if weight is None or weight.ndim != 2:
@@ -440,60 +503,100 @@ class ExpertParallelPlan:
             cost = 4 * (2 * input_width + 2 * output_width)
             expert = self._module_experts.get(module)
             if expert is None:
-                total += cost
+                per_token += cost
             else:
                 expert_costs[expert] = expert_costs.get(expert, 0) + cost
-        return max(1, total + max(expert_costs.values(), default=0))
+        for runtime_root, linears in runtime_groups.items():
+            unique_linears = tuple(dict.fromkeys(linears))
+            for attribute, fixed_estimate in (
+                ("estimate_streaming_runtime_fixed_bytes", True),
+                ("estimate_streaming_runtime_bytes_per_token", False),
+            ):
+                estimator = getattr(runtime_root, attribute, None)
+                if not callable(estimator):
+                    continue
+                estimate = estimator(unique_linears)
+                if isinstance(estimate, bool) or not isinstance(estimate, Integral):
+                    raise TypeError(
+                        f"{type(runtime_root).__qualname__}.{attribute} "
+                        "must return an integer"
+                    )
+                if estimate < 0:
+                    raise ValueError(
+                        f"{type(runtime_root).__qualname__}.{attribute} "
+                        "must be non-negative"
+                    )
+                if fixed_estimate:
+                    fixed += int(estimate)
+                else:
+                    per_token += int(estimate)
+        per_token += max(expert_costs.values(), default=0)
+        return fixed + per_token * num_tokens
 
     def primary_transfer_bytes_per_token(
-        self, model: nn.Module, modules: Sequence[nn.Module]
+        self,
+        model: nn.Module,
+        modules: Sequence[nn.Module],
+        *,
+        module_groups: Sequence[Sequence[nn.Module]] | None = None,
     ) -> int:
         """Bound live routed inputs and outputs using a collection's routing fanout."""
         from llmcompressor.modeling.moe.context import get_calibrate_all_experts_flag
 
-        resident = set(modules)
-        active_experts = {
-            self._module_experts[module]
-            for module in resident
-            if module in self._module_experts
-        }
-        total = 0
-        for collection in self.expert_collections:
-            parent = model.get_submodule(collection.rpartition(".")[0])
-            costs = []
-            for name in sorted(active_experts):
-                if not name.startswith(collection + "."):
+        resident = tuple(dict.fromkeys(modules))
+        groups = (
+            (resident,)
+            if module_groups is None
+            else tuple(tuple(dict.fromkeys(group)) for group in module_groups if group)
+        )
+
+        def transfer_bytes(group):
+            group = set(group)
+            active_experts = {
+                self._module_experts[module]
+                for module in group
+                if module in self._module_experts
+            }
+            total = 0
+            for collection in self.expert_collections:
+                parent = model.get_submodule(collection.rpartition(".")[0])
+                costs = []
+                for name in sorted(active_experts):
+                    if not name.startswith(collection + "."):
+                        continue
+                    expert = model.get_submodule(name)
+                    linears = [
+                        module
+                        for module in expert.modules()
+                        if isinstance(module, nn.Linear) and module in group
+                    ]
+                    if linears:
+                        width = max(
+                            max(module.in_features, module.out_features)
+                            for module in linears
+                        )
+                        costs.append(8 * width + 32)
+                if not costs:
                     continue
-                expert = model.get_submodule(name)
-                linears = [
-                    module for module in expert.modules()
-                    if isinstance(module, nn.Linear) and module in resident
-                ]
-                if linears:
-                    width = max(
-                        max(module.in_features, module.out_features)
-                        for module in linears
-                    )
-                    costs.append(8 * width + 32)
-            if not costs:
-                continue
-            all_experts = get_calibrate_all_experts_flag() or getattr(
-                parent, "calibrate_all_experts", False
-            )
-            router = getattr(parent, "gate", getattr(parent, "router", parent))
-            fanout = len(costs)
-            if not all_experts:
-                for attribute in ("topk", "top_k", "num_experts_per_tok"):
-                    value = getattr(router, attribute, None)
-                    if (
-                        isinstance(value, int)
-                        and not isinstance(value, bool)
-                        and value > 0
-                    ):
-                        fanout = min(fanout, value)
-                        break
-            total += max(costs) * fanout
-        return total
+                all_experts = get_calibrate_all_experts_flag() or getattr(
+                    parent, "calibrate_all_experts", False
+                )
+                router = getattr(parent, "gate", getattr(parent, "router", parent))
+                fanout = len(costs)
+                if not all_experts:
+                    for attribute in ("topk", "top_k", "num_experts_per_tok"):
+                        value = getattr(router, attribute, None)
+                        if (
+                            isinstance(value, int)
+                            and not isinstance(value, bool)
+                            and value > 0
+                        ):
+                            fanout = min(fanout, value)
+                            break
+                total += max(costs) * fanout
+            return total
+
+        return max((transfer_bytes(group) for group in groups), default=0)
 
 
 def _join_subgraphs(subgraphs: Sequence[Subgraph]) -> tuple[Graph, set[str]]:

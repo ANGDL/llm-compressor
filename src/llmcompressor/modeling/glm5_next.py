@@ -22,8 +22,10 @@ from torch.fx._symbolic_trace import is_fx_tracing
 
 from llmcompressor.utils.fusion_backend import (
     fusion_kda_adapter,
+    native_kda_workspace_bytes,
     require_fusion_provider,
     select_kda_backend,
+    windowed_native_kda_adapter,
 )
 from llmcompressor.utils.triton_backend import enable_fla_reference_kda
 
@@ -55,25 +57,27 @@ def _kda_backend_choice() -> str:
     return select_kda_backend(default_uses_triton=True)
 
 
-if _kda_backend_choice() == "fla_reference":
+_BOUND_KDA_BACKEND = _kda_backend_choice()
+
+if _BOUND_KDA_BACKEND == "fla_reference":
     _force_fla_reference_kda_backend()
 
 try:
     import transformers.models.glm5_next.modeling_glm5_next as _glm5_modeling
 
-    if _kda_backend_choice() == "fusion":
+    if _BOUND_KDA_BACKEND == "fusion":
         _fusion_provider = require_fusion_provider()
         _glm5_modeling.chunk_kimi_delta_attention = fusion_kda_adapter(_fusion_provider)
         _glm5_modeling.recurrent_kimi_delta_attention = fusion_kda_adapter(
             _fusion_provider, recurrent=True
         )
-    elif _kda_backend_choice() == "torch":
+    elif _BOUND_KDA_BACKEND == "torch":
         # The decorated functions retain the readable Transformers reference
         # under ``__wrapped__``.  Use it only when explicitly requested.
         import inspect
 
-        _glm5_modeling.chunk_kimi_delta_attention = inspect.unwrap(
-            _glm5_modeling.chunk_kimi_delta_attention
+        _glm5_modeling.chunk_kimi_delta_attention = windowed_native_kda_adapter(
+            inspect.unwrap(_glm5_modeling.chunk_kimi_delta_attention)
         )
         _glm5_modeling.recurrent_kimi_delta_attention = inspect.unwrap(
             _glm5_modeling.recurrent_kimi_delta_attention
@@ -323,6 +327,31 @@ def _register_mtp_no_split_module(model: nn.Module) -> None:
 def prepare_streaming_moe(model: nn.Module) -> None:
     """Keep routed expert calls visible to FX in the GLM text and MTP layers."""
 
+    def estimate_kda_runtime_per_token(self, modules):
+        linears = tuple(module for module in modules if isinstance(module, nn.Linear))
+        transient = max(
+            (
+                4 * (2 * module.in_features + 2 * module.out_features)
+                for module in linears
+            ),
+            default=0,
+        )
+        outputs = sum(4 * module.out_features for module in linears)
+        backend_workspace = (
+            2 * self.num_heads * (4 * self.head_dim + 1) if backend == "fla" else 0
+        )
+        return max(transient, outputs) + backend_workspace
+
+    def estimate_kda_fixed_runtime(self, _modules):
+        recurrent_state = (
+            self.num_heads * self.head_dim * self.head_dim * torch.float32.itemsize
+        )
+        if backend != "torch":
+            return recurrent_state
+        return recurrent_state + native_kda_workspace_bytes(
+            64, self.num_heads, self.head_dim, self.head_dim
+        )
+
     def forward(self, hidden_states):
         residual = hidden_states
         _, topk_weights, topk_indices = self.gate(hidden_states)
@@ -330,7 +359,25 @@ def prepare_streaming_moe(model: nn.Module) -> None:
         hidden_states = self.experts(hidden_states, topk_indices, topk_weights)
         return hidden_states.reshape_as(residual) + self.shared_experts(residual)
 
-    for layer in model.model.language_model.layers:
+    backend = _BOUND_KDA_BACKEND
+    text_config = model.config.get_text_config()
+    linear_attn_config = getattr(text_config, "linear_attn_config", None)
+    kda_layers = set(getattr(linear_attn_config, "kda_layers", ()) or ())
+    model.config._streaming_kda_backend = backend
+    for layer_index, layer in enumerate(model.model.language_model.layers):
+        if layer_index in kda_layers and backend in {"torch", "fla", "fusion"}:
+            policy = {
+                "torch": "glm5-kda-windowed-native-v1",
+                "fla": "glm5-kda-fla-v1",
+                "fusion": "glm5-kda-fusion-v1",
+            }[backend]
+            layer.self_attn._streaming_runtime_policy = policy
+            layer.self_attn.estimate_streaming_runtime_bytes_per_token = (
+                types.MethodType(estimate_kda_runtime_per_token, layer.self_attn)
+            )
+            layer.self_attn.estimate_streaming_runtime_fixed_bytes = types.MethodType(
+                estimate_kda_fixed_runtime, layer.self_attn
+            )
         if isinstance(layer.mlp, Glm5NextTextMoE):
             layer.mlp.forward = types.MethodType(forward, layer.mlp)
 

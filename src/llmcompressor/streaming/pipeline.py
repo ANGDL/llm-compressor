@@ -24,7 +24,7 @@ from llmcompressor.modifiers.quantization.calibration import (
 from llmcompressor.modifiers.quantization.quantization.mixin import QuantizationMixin
 from llmcompressor.modifiers.utils.hooks import HooksMixin
 from llmcompressor.pipelines.cache import IntermediatesCache, IntermediateValue
-from llmcompressor.pipelines.sequential.helpers import Subgraph
+from llmcompressor.pipelines.sequential.helpers import Subgraph, get_node_roots
 from llmcompressor.recipe import Recipe
 from llmcompressor.utils.hardware_ops import available_hardware_ops
 from llmcompressor.utils.helpers import DisableQuantization
@@ -794,6 +794,27 @@ def _target_group_input_names(subgraphs: Sequence[Subgraph]) -> set[str]:
         available.update(output.args[0])
         available.difference_update(subgraph.consumed_names)
     return required
+
+
+def _runtime_module_groups(model, subgraphs):
+    """Group resident modules by one FX operation for peak runtime admission."""
+
+    groups = []
+    for subgraph in subgraphs:
+        for node in subgraph.graph.nodes:
+            roots = get_node_roots(node)
+            if not roots:
+                continue
+            modules = tuple(
+                dict.fromkeys(
+                    module
+                    for root in roots
+                    for module in model.get_submodule(str(root)).modules()
+                )
+            )
+            if modules:
+                groups.append(modules)
+    return tuple(groups)
 
 
 def _build_expert_region_for_group(
@@ -1829,6 +1850,9 @@ def _run_subgraph_streaming_pipeline(
                             for module in subgraph.submodules(adapter.model)
                         )
                     )
+                    runtime_module_groups = _runtime_module_groups(
+                        adapter.model, subgraphs
+                    )
                     if runtime_adapters:
                         weight_stack.enter_context(
                             target_rng_scope(seed, group_index, device)
@@ -1951,18 +1975,7 @@ def _run_subgraph_streaming_pipeline(
                                         owner_plan, dtype=target_dtype
                                     )
                                 )
-                                runtime_bytes_per_token = (
-                                    expert_parallel.runtime_bytes_per_token(
-                                        adapter.model,
-                                        owner_device,
-                                        modules=resident_modules,
-                                        boundary_bytes_per_token=(
-                                            boundary_bytes_per_token
-                                            if owner_device == device
-                                            else 0
-                                        ),
-                                    )
-                                )
+                                owner_transfer_per_token = 0
                                 if owner_device == expert_parallel.devices[0]:
                                     transfer_fn = (
                                         expert_parallel.primary_transfer_bytes_per_token
@@ -1970,8 +1983,9 @@ def _run_subgraph_streaming_pipeline(
                                     owner_transfer = transfer_fn(
                                         adapter.model,
                                         resident_modules,
+                                        module_groups=runtime_module_groups,
                                     )
-                                    runtime_bytes_per_token += owner_transfer
+                                    owner_transfer_per_token = owner_transfer
 
                                 def memory_at(tokens):
                                     return max(
@@ -1986,11 +2000,28 @@ def _run_subgraph_streaming_pipeline(
                                         for phase in phases
                                     )
 
+                                def runtime_at(tokens):
+                                    return (
+                                        expert_parallel.runtime_bytes(
+                                            adapter.model,
+                                            owner_device,
+                                            num_tokens=tokens,
+                                            modules=resident_modules,
+                                            module_groups=runtime_module_groups,
+                                            boundary_bytes_per_token=(
+                                                boundary_bytes_per_token
+                                                if owner_device == device
+                                                else 0
+                                            ),
+                                        )
+                                        + owner_transfer_per_token * tokens
+                                    )
+
                                 def required_at(tokens):
                                     return (
                                         owner_weights
                                         + memory_at(tokens)
-                                        + runtime_bytes_per_token * tokens
+                                        + runtime_at(tokens)
                                     )
 
                                 usable = device_budget.usable_bytes(owner_device)
@@ -2029,6 +2060,7 @@ def _run_subgraph_streaming_pipeline(
                                     )
                                 owner_capacities[owner_device] = capacity
                                 owner_required = required_at(capacity)
+                                owner_runtime = runtime_at(capacity)
                                 weight_stack.enter_context(
                                     device_budget.reserve(
                                         f"{target_label} expert owner {owner_device}",
@@ -2049,8 +2081,9 @@ def _run_subgraph_streaming_pipeline(
                                     f"weights_gib={owner_weights / 2**30:.2f} | "
                                     "modifier_peak_gib="
                                     f"{memory_at(capacity) / 2**30:.2f} | "
-                                    "runtime_bytes/token="
-                                    f"{runtime_bytes_per_token:,} | "
+                                    f"runtime_gib={owner_runtime / 2**30:.2f} | "
+                                    "runtime_effective_bytes/token="
+                                    f"{owner_runtime // max(1, capacity):,} | "
                                     f"token_capacity={capacity:,} | "
                                     f"required_gib={owner_required / 2**30:.2f} | "
                                     f"usable_gib={usable_text}"

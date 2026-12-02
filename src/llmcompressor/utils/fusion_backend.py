@@ -11,12 +11,19 @@ from __future__ import annotations
 import importlib
 import os
 from collections.abc import Callable
+from functools import wraps
+from math import ceil
 from typing import Any, Protocol, runtime_checkable
+
+import torch
+from loguru import logger
 
 FUSION_BACKEND_MODULE = "llmcompressor_fusion_backend"
 KDA_BACKEND_ENV = "LLMCOMPRESSOR_KDA_BACKEND"
+KDA_WINDOW_TOKENS_ENV = "LLMCOMPRESSOR_KDA_WINDOW_TOKENS"
 KDA_BACKENDS = frozenset({"auto", "default", "fusion", "fla", "torch", "fla_reference"})
 _FALSE_VALUES = {"", "0", "false", "no", "off"}
+_LOGGED_NATIVE_WINDOWS: set[tuple[str, int, int, int, int]] = set()
 
 
 @runtime_checkable
@@ -114,6 +121,235 @@ def select_kda_backend(*, default_uses_triton: bool) -> str:
     if choice == "fusion":
         require_fusion_provider()
     return choice
+
+
+def native_kda_workspace_bytes(
+    sequence_length: int,
+    num_heads: int,
+    key_dim: int,
+    value_dim: int | None = None,
+    *,
+    batch_size: int = 1,
+    chunk_size: int = 64,
+) -> int:
+    """Conservatively estimate the Transformers native chunk-KDA workspace."""
+
+    if min(sequence_length, num_heads, key_dim, batch_size, chunk_size) <= 0:
+        raise ValueError("native KDA dimensions must be positive")
+    value_dim = key_dim if value_dim is None else value_dim
+    if value_dim <= 0:
+        raise ValueError("native KDA value_dim must be positive")
+
+    chunks = ceil(sequence_length / chunk_size)
+    padded_tokens = chunks * chunk_size
+    fp32_bytes = torch.float32.itemsize
+    token_vectors = (
+        batch_size
+        * padded_tokens
+        * num_heads
+        * (5 * key_dim + 3 * value_dim + 1)
+        * fp32_bytes
+    )
+    decay_mask = (
+        batch_size * chunks * num_heads * chunk_size * chunk_size * key_dim * fp32_bytes
+    )
+    attention_matrices = (
+        2 * batch_size * chunks * num_heads * chunk_size * chunk_size * fp32_bytes
+    )
+    return token_vectors + decay_mask + attention_matrices
+
+
+def _configured_kda_window_tokens(chunk_size: int) -> int | None:
+    configured = os.getenv(KDA_WINDOW_TOKENS_ENV)
+    if configured is None or not configured.strip():
+        return None
+    try:
+        tokens = int(configured)
+    except ValueError as error:
+        raise ValueError(f"{KDA_WINDOW_TOKENS_ENV} must be an integer") from error
+    if tokens <= 0:
+        raise ValueError(f"{KDA_WINDOW_TOKENS_ENV} must be positive")
+    return max(chunk_size, tokens // chunk_size * chunk_size)
+
+
+def _allocatable_device_bytes(tensor: torch.Tensor) -> int | None:
+    if tensor.device.type != "cuda" or not torch.cuda.is_available():
+        return None
+    free, _total = torch.cuda.mem_get_info(tensor.device)
+    reserved = torch.cuda.memory_reserved(tensor.device)
+    allocated = torch.cuda.memory_allocated(tensor.device)
+    return int(free + max(0, reserved - allocated))
+
+
+def _native_kda_window_tokens(
+    query: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    chunk_size: int,
+    available_bytes: int,
+) -> int:
+    per_chunk = native_kda_workspace_bytes(
+        chunk_size,
+        query.shape[2],
+        query.shape[3],
+        value.shape[3],
+        batch_size=query.shape[0],
+        chunk_size=chunk_size,
+    )
+    chunks = max(1, available_bytes // per_chunk)
+    return min(query.shape[1], chunks * chunk_size)
+
+
+def windowed_native_kda_adapter(function):
+    """Bound native chunk-KDA workspace with state-preserving token windows."""
+
+    @wraps(function)
+    def adapted(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        chunk_size=64,
+        initial_state=None,
+        output_final_state=False,
+        use_qk_l2norm_in_kernel=False,
+        **kwargs,
+    ):
+        sequence_length = query.shape[1]
+        if sequence_length == 0:
+            return function(
+                query,
+                key,
+                value,
+                g,
+                beta,
+                chunk_size=chunk_size,
+                initial_state=initial_state,
+                output_final_state=output_final_state,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                **kwargs,
+            )
+        configured_window = _configured_kda_window_tokens(chunk_size)
+        available = _allocatable_device_bytes(query)
+        full_workspace = native_kda_workspace_bytes(
+            sequence_length,
+            query.shape[2],
+            query.shape[3],
+            value.shape[3],
+            batch_size=query.shape[0],
+            chunk_size=chunk_size,
+        )
+        if configured_window is None and (
+            available is None or full_workspace <= available
+        ):
+            try:
+                return function(
+                    query,
+                    key,
+                    value,
+                    g,
+                    beta,
+                    chunk_size=chunk_size,
+                    initial_state=initial_state,
+                    output_final_state=output_final_state,
+                    use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                    **kwargs,
+                )
+            except torch.OutOfMemoryError:
+                if available is None:
+                    raise
+                if query.device.type == "cuda":
+                    torch.cuda.empty_cache()
+                logger.warning(
+                    "Full native KDA exceeded live device headroom; retrying "
+                    "with state-preserving windows"
+                )
+
+        output = torch.empty(
+            (*query.shape[:3], value.shape[3]),
+            dtype=query.dtype,
+            device=query.device,
+        )
+        if configured_window is None:
+            available = _allocatable_device_bytes(query)
+            if available is None:
+                raise RuntimeError(
+                    "Automatic native KDA windowing requires a CUDA device"
+                )
+            window_tokens = _native_kda_window_tokens(
+                query,
+                value,
+                chunk_size=chunk_size,
+                available_bytes=available,
+            )
+        else:
+            window_tokens = min(sequence_length, configured_window)
+
+        original_state = initial_state
+        while True:
+            state = (
+                torch.zeros(
+                    query.shape[0],
+                    query.shape[2],
+                    query.shape[3],
+                    value.shape[3],
+                    dtype=torch.float32,
+                    device=query.device,
+                )
+                if original_state is None
+                else original_state.to(device=query.device, dtype=torch.float32)
+            )
+            chunk_output = None
+            try:
+                for start in range(0, sequence_length, window_tokens):
+                    end = min(sequence_length, start + window_tokens)
+                    chunk_output, state = function(
+                        query[:, start:end],
+                        key[:, start:end],
+                        value[:, start:end],
+                        g[:, start:end],
+                        beta[:, start:end],
+                        chunk_size=chunk_size,
+                        initial_state=state,
+                        output_final_state=True,
+                        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                        **kwargs,
+                    )
+                    output[:, start:end].copy_(chunk_output)
+                break
+            except torch.OutOfMemoryError:
+                if window_tokens <= chunk_size:
+                    raise
+                del chunk_output, state
+                window_tokens = max(
+                    chunk_size,
+                    (window_tokens // 2) // chunk_size * chunk_size,
+                )
+                if query.device.type == "cuda":
+                    torch.cuda.empty_cache()
+                logger.warning(
+                    "Native KDA window exceeded live device headroom; retrying "
+                    f"with {window_tokens:,} tokens"
+                )
+
+        identity = (
+            str(query.device),
+            query.shape[2],
+            query.shape[3],
+            value.shape[3],
+            window_tokens,
+        )
+        if identity not in _LOGGED_NATIVE_WINDOWS:
+            _LOGGED_NATIVE_WINDOWS.add(identity)
+            logger.info(
+                "Native KDA uses state-preserving windows | "
+                f"device={query.device} | tokens={window_tokens:,} | "
+                f"sequence={sequence_length:,}"
+            )
+        return output, state if output_final_state else None
+
+    return adapted
 
 
 def fusion_kda_adapter(provider: FusionKDAProvider, *, recurrent: bool = False):
