@@ -13,6 +13,7 @@ import json
 import os
 import re
 import types
+from collections.abc import Mapping
 from threading import get_ident
 
 import torch
@@ -362,7 +363,14 @@ def prepare_streaming_moe(model: nn.Module) -> None:
     backend = _BOUND_KDA_BACKEND
     text_config = model.config.get_text_config()
     linear_attn_config = getattr(text_config, "linear_attn_config", None)
-    kda_layers = set(getattr(linear_attn_config, "kda_layers", ()) or ())
+    kda_layers = set(
+        (
+            linear_attn_config.get("kda_layers", ())
+            if isinstance(linear_attn_config, Mapping)
+            else getattr(linear_attn_config, "kda_layers", ())
+        )
+        or ()
+    )
     model.config._streaming_kda_backend = backend
     for layer_index, layer in enumerate(model.model.language_model.layers):
         if layer_index in kda_layers and backend in {"torch", "fla", "fusion"}:

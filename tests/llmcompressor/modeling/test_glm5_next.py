@@ -129,9 +129,16 @@ def test_force_fla_reference_kda_backend_replaces_fla_entrypoints(monkeypatch):
     assert callable(kda.fused_recurrent_kda)
 
 
-def test_prepare_streaming_moe_marks_bounded_kda_runtime(monkeypatch):
+@pytest.mark.parametrize("linear_config_as_dict", [False, True])
+def test_prepare_streaming_moe_marks_bounded_kda_runtime(
+    monkeypatch, linear_config_as_dict
+):
     class Config:
-        linear_attn_config = type("LinearConfig", (), {"kda_layers": [0]})()
+        linear_attn_config = (
+            {"kda_layers": [0]}
+            if linear_config_as_dict
+            else type("LinearConfig", (), {"kda_layers": [0]})()
+        )
 
     class Model(torch.nn.Module):
         def __init__(self):
