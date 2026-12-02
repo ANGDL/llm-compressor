@@ -224,6 +224,14 @@ def test_runtime_admission_uses_fx_group_peak_and_declared_policy():
     )
 
     assert runtime == 2 * 7 + max(100 + 2 * 4 * (8 + 8), 2 * 8 * (8 + 4))
+    assert (
+        plan.runtime_fixed_bytes(
+            torch.device("cpu:0"),
+            modules=(*runtime_group, model.tail),
+            module_groups=(runtime_group, (model.tail,)),
+        )
+        == 100
+    )
     assert plan.runtime_policies == (("runtime", "bounded-test-v1"),)
     assert plan.to_dict()["runtime_policies"] == [
         {"module": "runtime", "policy": "bounded-test-v1"}

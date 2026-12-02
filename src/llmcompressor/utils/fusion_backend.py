@@ -11,6 +11,8 @@ from __future__ import annotations
 import importlib
 import os
 from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import wraps
 from math import ceil
 from typing import Any, Protocol, runtime_checkable
@@ -24,6 +26,9 @@ KDA_WINDOW_TOKENS_ENV = "LLMCOMPRESSOR_KDA_WINDOW_TOKENS"
 KDA_BACKENDS = frozenset({"auto", "default", "fusion", "fla", "torch", "fla_reference"})
 _FALSE_VALUES = {"", "0", "false", "no", "off"}
 _LOGGED_NATIVE_WINDOWS: set[tuple[str, int, int, int, int]] = set()
+_KDA_WORKSPACE_LIMIT: ContextVar[int | None] = ContextVar(
+    "llmcompressor_kda_workspace_limit", default=None
+)
 
 
 @runtime_checkable
@@ -188,6 +193,29 @@ def _allocatable_device_bytes(tensor: torch.Tensor) -> int | None:
     return int(free + max(0, reserved - allocated))
 
 
+@contextmanager
+def kda_workspace_limit(max_bytes: int | None):
+    """Bound KDA transient workspace within the caller's admission reservation."""
+
+    if max_bytes is not None and max_bytes <= 0:
+        raise ValueError("KDA workspace limit must be positive")
+    token = _KDA_WORKSPACE_LIMIT.set(max_bytes)
+    try:
+        yield
+    finally:
+        _KDA_WORKSPACE_LIMIT.reset(token)
+
+
+def _bounded_kda_workspace_bytes(tensor: torch.Tensor) -> int | None:
+    available = _allocatable_device_bytes(tensor)
+    limit = _KDA_WORKSPACE_LIMIT.get()
+    if available is None:
+        return limit
+    if limit is None:
+        return available
+    return min(available, limit)
+
+
 def _native_kda_window_tokens(
     query: torch.Tensor,
     value: torch.Tensor,
@@ -238,7 +266,7 @@ def windowed_native_kda_adapter(function):
                 **kwargs,
             )
         configured_window = _configured_kda_window_tokens(chunk_size)
-        available = _allocatable_device_bytes(query)
+        available = _bounded_kda_workspace_bytes(query)
         full_workspace = native_kda_workspace_bytes(
             sequence_length,
             query.shape[2],
@@ -291,7 +319,7 @@ def windowed_native_kda_adapter(function):
             else initial_state.to(device=query.device, dtype=torch.float32)
         )
         if configured_window is None:
-            available = _allocatable_device_bytes(query)
+            available = _bounded_kda_workspace_bytes(query)
             if available is None:
                 raise RuntimeError(
                     "Automatic native KDA windowing requires a CUDA device"

@@ -26,6 +26,7 @@ from llmcompressor.modifiers.utils.hooks import HooksMixin
 from llmcompressor.pipelines.cache import IntermediatesCache, IntermediateValue
 from llmcompressor.pipelines.sequential.helpers import Subgraph, get_node_roots
 from llmcompressor.recipe import Recipe
+from llmcompressor.utils.fusion_backend import kda_workspace_limit
 from llmcompressor.utils.hardware_ops import available_hardware_ops
 from llmcompressor.utils.helpers import DisableQuantization
 from llmcompressor.utils.int4_packing import DEFAULT_INT4_PACKING_WORKSPACE_BYTES
@@ -1969,6 +1970,7 @@ def _run_subgraph_streaming_pipeline(
                                 1,
                                 max_boundary_bytes_per_token,
                             )
+                            primary_kda_workspace = None
                             for owner_device, owner_plan in owner_plans:
                                 owner_weights = (
                                     adapter.weight_session.estimate_materialized_bytes(
@@ -2061,6 +2063,30 @@ def _run_subgraph_streaming_pipeline(
                                 owner_capacities[owner_device] = capacity
                                 owner_required = required_at(capacity)
                                 owner_runtime = runtime_at(capacity)
+                                if (
+                                    owner_device == expert_parallel.devices[0]
+                                    and usable is not None
+                                    and any(
+                                        policy.startswith("glm5-kda-")
+                                        for _name, policy
+                                        in expert_parallel.runtime_policies
+                                    )
+                                ):
+                                    fixed_runtime = (
+                                        expert_parallel.runtime_fixed_bytes(
+                                            owner_device,
+                                            modules=resident_modules,
+                                            module_groups=runtime_module_groups,
+                                        )
+                                    )
+                                    if fixed_runtime:
+                                        extra_workspace = max(
+                                            0, usable - owner_required
+                                        )
+                                        primary_kda_workspace = (
+                                            fixed_runtime + extra_workspace
+                                        )
+                                        owner_required += extra_workspace
                                 weight_stack.enter_context(
                                     device_budget.reserve(
                                         f"{target_label} expert owner {owner_device}",
@@ -2073,6 +2099,12 @@ def _run_subgraph_streaming_pipeline(
                                     if usable is not None
                                     else "unknown"
                                 )
+                                kda_workspace_text = (
+                                    f"{primary_kda_workspace / 2**30:.2f}"
+                                    if owner_device == expert_parallel.devices[0]
+                                    and primary_kda_workspace is not None
+                                    else "n/a"
+                                )
                                 streaming_logger.info(
                                     f"{target_label} | EP admission | "
                                     "rank="
@@ -2082,11 +2114,16 @@ def _run_subgraph_streaming_pipeline(
                                     "modifier_peak_gib="
                                     f"{memory_at(capacity) / 2**30:.2f} | "
                                     f"runtime_gib={owner_runtime / 2**30:.2f} | "
+                                    f"kda_workspace_gib={kda_workspace_text} | "
                                     "runtime_effective_bytes/token="
                                     f"{owner_runtime // max(1, capacity):,} | "
                                     f"token_capacity={capacity:,} | "
                                     f"required_gib={owner_required / 2**30:.2f} | "
                                     f"usable_gib={usable_text}"
+                                )
+                            if primary_kda_workspace is not None:
+                                weight_stack.enter_context(
+                                    kda_workspace_limit(primary_kda_workspace)
                                 )
                             token_store.commit_ep_token_plan(
                                 group_index,

@@ -4,6 +4,7 @@ import torch
 
 from llmcompressor.utils.fusion_backend import (
     KDA_WINDOW_TOKENS_ENV,
+    kda_workspace_limit,
     native_kda_workspace_bytes,
     windowed_native_kda_adapter,
 )
@@ -55,6 +56,36 @@ def test_windowed_native_kda_preserves_state_and_outputs(monkeypatch):
     )
     torch.testing.assert_close(output, expected)
     torch.testing.assert_close(state, second_state)
+    assert calls == [64, 64]
+
+
+def test_windowed_native_kda_honors_admission_workspace(monkeypatch):
+    calls = []
+
+    def native(query, key, value, g, beta, initial_state, output_final_state, **_):
+        del key, g, beta
+        calls.append(query.shape[1])
+        return value, initial_state if output_final_state else None
+
+    monkeypatch.delenv(KDA_WINDOW_TOKENS_ENV, raising=False)
+    monkeypatch.setattr(
+        "llmcompressor.utils.fusion_backend._allocatable_device_bytes",
+        lambda _tensor: 2**60,
+    )
+    query = torch.ones(1, 128, 2, 4)
+    beta = torch.ones(1, 128, 2)
+    per_chunk = native_kda_workspace_bytes(64, 2, 4, 4)
+
+    with kda_workspace_limit(2 * per_chunk - 1):
+        windowed_native_kda_adapter(native)(
+            query,
+            query,
+            query,
+            query,
+            beta,
+            output_final_state=True,
+        )
+
     assert calls == [64, 64]
 
 

@@ -470,8 +470,11 @@ class ExpertParallelPlan:
             groups = tuple((*common, *group) for group in groups) or (common,)
         peak = max(
             (
-                self._runtime_group_bytes(group, resolved, num_tokens)
+                fixed + per_token * num_tokens
                 for group in groups
+                for fixed, per_token in (
+                    self._runtime_group_components(group, resolved),
+                )
             ),
             default=0,
         )
@@ -480,7 +483,35 @@ class ExpertParallelPlan:
         )
         return max(1, boundary + peak)
 
-    def _runtime_group_bytes(self, modules, device, num_tokens):
+    def runtime_fixed_bytes(
+        self,
+        device: torch.device,
+        *,
+        modules: Sequence[nn.Module] = (),
+        module_groups: Sequence[Sequence[nn.Module]] | None = None,
+    ) -> int:
+        """Return the largest declared fixed workspace across FX operations."""
+
+        resolved = torch.device(device)
+        resident = tuple(dict.fromkeys(modules or self.module_devices))
+        groups = (
+            (resident,)
+            if module_groups is None
+            else tuple(tuple(dict.fromkeys(group)) for group in module_groups if group)
+        )
+        covered = {module for group in groups for module in group}
+        common = tuple(module for module in resident if module not in covered)
+        if common:
+            groups = tuple((*common, *group) for group in groups) or (common,)
+        return max(
+            (
+                self._runtime_group_components(group, resolved)[0]
+                for group in groups
+            ),
+            default=0,
+        )
+
+    def _runtime_group_components(self, modules, device):
         fixed = 0
         per_token = 0
         expert_costs: dict[str, int] = {}
@@ -531,7 +562,7 @@ class ExpertParallelPlan:
                 else:
                     per_token += int(estimate)
         per_token += max(expert_costs.values(), default=0)
-        return fixed + per_token * num_tokens
+        return fixed, per_token
 
     def primary_transfer_bytes_per_token(
         self,
