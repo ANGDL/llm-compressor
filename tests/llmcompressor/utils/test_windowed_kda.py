@@ -4,8 +4,10 @@ import torch
 
 from llmcompressor.utils.fusion_backend import (
     KDA_WINDOW_TOKENS_ENV,
+    available_attention_runtime_bytes,
     kda_workspace_limit,
     native_kda_workspace_bytes,
+    runtime_workspace_limit,
     windowed_native_kda_adapter,
 )
 
@@ -87,6 +89,16 @@ def test_windowed_native_kda_honors_admission_workspace(monkeypatch):
         )
 
     assert calls == [64, 64]
+
+
+def test_attention_workspace_bounds_live_runtime(monkeypatch):
+    monkeypatch.setattr(
+        "llmcompressor.utils.fusion_backend._allocatable_device_bytes",
+        lambda _tensor: 4096,
+    )
+
+    with runtime_workspace_limit(1024):
+        assert available_attention_runtime_bytes(torch.ones(1)) == 1024
 
 
 def test_windowed_native_kda_matches_transformers_reference(monkeypatch):

@@ -238,6 +238,31 @@ def test_runtime_admission_uses_fx_group_peak_and_declared_policy():
     ]
 
 
+def test_runtime_admission_invokes_policy_without_linear_children():
+    model = _MoE(1)
+    model.workspace = nn.Identity()
+    model.workspace._streaming_runtime_policy = "workspace-only-v1"
+    model.workspace.estimate_streaming_runtime_bytes_per_token = lambda _modules: 7
+    model.workspace.estimate_streaming_runtime_fixed_bytes = lambda _modules: 11
+    plan = ExpertParallelPlan.from_model(
+        model,
+        _targets(model),
+        ("cpu:0", "cpu:1"),
+    )
+
+    assert (
+        plan.runtime_bytes(
+            model,
+            torch.device("cpu:0"),
+            num_tokens=5,
+            modules=(model.workspace,),
+            module_groups=((model.workspace,),),
+        )
+        == 46
+    )
+    assert plan.runtime_policies == (("workspace", "workspace-only-v1"),)
+
+
 def test_external_adapter_collection_can_drive_plan_and_proxy_ids():
     model = _MoE(4)
 

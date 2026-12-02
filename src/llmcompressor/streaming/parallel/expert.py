@@ -106,6 +106,7 @@ class ExpertParallelPlan:
     _module_runtime_roots: dict[nn.Module, nn.Module] = field(
         default_factory=dict, repr=False
     )
+    _runtime_roots: set[nn.Module] = field(default_factory=set, repr=False)
     backend = "single-process-expert-parallel-v1"
 
     def __post_init__(self):
@@ -274,6 +275,7 @@ class ExpertParallelPlan:
                 )
             )
             runtime_policies.append((name, policy))
+            plan._runtime_roots.add(module)
             for child in module.modules():
                 if isinstance(child, nn.Linear):
                     plan._module_runtime_roots[child] = module
@@ -516,6 +518,10 @@ class ExpertParallelPlan:
         per_token = 0
         expert_costs: dict[str, int] = {}
         runtime_groups: dict[nn.Module, list[nn.Linear]] = {}
+        module_set = set(modules)
+        for runtime_root in self._runtime_roots.intersection(module_set):
+            if self.module_devices.get(runtime_root) == device:
+                runtime_groups[runtime_root] = []
         for module in modules:
             if (
                 not isinstance(module, nn.Linear)

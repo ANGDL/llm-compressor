@@ -42,9 +42,23 @@ from llmcompressor.streaming.pipeline import (
     _empty_device_cache,
     _initialize_run,
     _iter_execution_batches,
+    _reusable_runtime_workspace,
     _stage_logger,
     _write_loaded_target_direct,
 )
+
+
+def test_reusable_runtime_workspace_excludes_boundary_and_transfer():
+    assert (
+        _reusable_runtime_workspace(
+            1_000,
+            capacity=10,
+            transfer_bytes_per_token=3,
+            boundary_bytes_per_token=7,
+            extra_bytes=200,
+        )
+        == 1_100
+    )
 
 
 @pytest.mark.parametrize(

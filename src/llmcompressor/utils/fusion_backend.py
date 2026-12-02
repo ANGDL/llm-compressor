@@ -26,8 +26,8 @@ KDA_WINDOW_TOKENS_ENV = "LLMCOMPRESSOR_KDA_WINDOW_TOKENS"
 KDA_BACKENDS = frozenset({"auto", "default", "fusion", "fla", "torch", "fla_reference"})
 _FALSE_VALUES = {"", "0", "false", "no", "off"}
 _LOGGED_NATIVE_WINDOWS: set[tuple[str, int, int, int, int]] = set()
-_KDA_WORKSPACE_LIMIT: ContextVar[int | None] = ContextVar(
-    "llmcompressor_kda_workspace_limit", default=None
+_RUNTIME_WORKSPACE_LIMIT: ContextVar[int | None] = ContextVar(
+    "llmcompressor_runtime_workspace_limit", default=None
 )
 
 
@@ -194,26 +194,56 @@ def _allocatable_device_bytes(tensor: torch.Tensor) -> int | None:
 
 
 @contextmanager
-def kda_workspace_limit(max_bytes: int | None):
-    """Bound KDA transient workspace within the caller's admission reservation."""
+def runtime_workspace_limit(max_bytes: int | None):
+    """Bound model runtime workspaces within the caller's admission reservation."""
 
     if max_bytes is not None and max_bytes <= 0:
-        raise ValueError("KDA workspace limit must be positive")
-    token = _KDA_WORKSPACE_LIMIT.set(max_bytes)
+        raise ValueError("runtime workspace limit must be positive")
+    token = _RUNTIME_WORKSPACE_LIMIT.set(max_bytes)
     try:
         yield
     finally:
-        _KDA_WORKSPACE_LIMIT.reset(token)
+        _RUNTIME_WORKSPACE_LIMIT.reset(token)
 
 
-def _bounded_kda_workspace_bytes(tensor: torch.Tensor) -> int | None:
+@contextmanager
+def attention_workspace_limit(max_bytes: int | None):
+    """Backward-compatible alias for the shared runtime workspace limit."""
+
+    with runtime_workspace_limit(max_bytes):
+        yield
+
+
+@contextmanager
+def kda_workspace_limit(max_bytes: int | None):
+    """Backward-compatible alias for the shared attention workspace limit."""
+
+    with runtime_workspace_limit(max_bytes):
+        yield
+
+
+def available_runtime_workspace_bytes(
+    tensor: torch.Tensor,
+) -> int | None:
+    """Return the smaller of live allocator capacity and admitted runtime."""
+
     available = _allocatable_device_bytes(tensor)
-    limit = _KDA_WORKSPACE_LIMIT.get()
+    limit = _RUNTIME_WORKSPACE_LIMIT.get()
     if available is None:
         return limit
     if limit is None:
         return available
     return min(available, limit)
+
+
+def available_attention_runtime_bytes(tensor: torch.Tensor) -> int | None:
+    """Backward-compatible alias for shared model runtime capacity."""
+
+    return available_runtime_workspace_bytes(tensor)
+
+
+def _bounded_kda_workspace_bytes(tensor: torch.Tensor) -> int | None:
+    return available_runtime_workspace_bytes(tensor)
 
 
 def _native_kda_window_tokens(

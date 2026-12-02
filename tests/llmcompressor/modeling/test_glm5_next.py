@@ -1,3 +1,5 @@
+import copy
+import types
 from unittest.mock import Mock
 
 import pytest
@@ -10,7 +12,9 @@ from transformers.models.glm5_next.configuration_glm5_next import (
 )
 from transformers.models.glm5_next.modeling_glm5_next import (
     Glm5NextForConditionalGeneration,
+    Glm5NextTextAttention,
     Glm5NextTextExperts,
+    Glm5NextTextHyperConnection,
 )
 
 import llmcompressor.modeling.glm5_next as glm5_next
@@ -179,6 +183,240 @@ def test_prepare_streaming_moe_marks_bounded_kda_runtime(
     assert model.config._streaming_kda_backend == "torch"
 
 
+def _tiny_dsa_config():
+    return Glm5NextTextConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        moe_intermediate_size=8,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        q_lora_rank=8,
+        kv_lora_rank=8,
+        qk_nope_head_dim=8,
+        qk_rope_head_dim=0,
+        v_head_dim=8,
+        index_head_dim=8,
+        index_n_heads=2,
+        index_topk=4,
+        index_kpool=2,
+        layer_types=["deepseek_sparse_attention"] * 2,
+        mlp_layer_types=["sparse"] * 2,
+        indexer_types=["full", "shared"],
+    )
+
+
+@torch.no_grad()
+def test_windowed_dsa_matches_full_attention(monkeypatch):
+    torch.manual_seed(11)
+    config = _tiny_dsa_config()
+    config._attn_implementation = "sdpa"
+    expected_attention = Glm5NextTextAttention(config, layer_idx=0).eval()
+    actual_attention = copy.deepcopy(expected_attention)
+    calls = []
+    original_forward = actual_attention.forward
+
+    def recording_forward(**kwargs):
+        calls.append(kwargs["hidden_states"].shape[1])
+        return original_forward(**kwargs)
+
+    actual_attention._streaming_dsa_forward = recording_forward
+    actual_attention.forward = types.MethodType(
+        glm5_next._windowed_dsa_forward, actual_attention
+    )
+    monkeypatch.setenv(glm5_next.DSA_WINDOW_TOKENS_ENV, "4")
+    hidden_states = torch.randn(1, 12, config.hidden_size)
+    attention_mask = torch.ones(1, 12, dtype=torch.bool)
+
+    expected, _, expected_topk = expected_attention(hidden_states, attention_mask)
+    actual, actual_weights, actual_topk = actual_attention(
+        hidden_states, attention_mask
+    )
+
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(actual_topk, expected_topk)
+    assert actual_weights is None
+    assert calls == [4, 4, 4]
+
+
+@torch.no_grad()
+def test_windowed_dsa_preserves_shared_topk(monkeypatch):
+    torch.manual_seed(13)
+    config = _tiny_dsa_config()
+    config._attn_implementation = "sdpa"
+    full_attention = Glm5NextTextAttention(config, layer_idx=0).eval()
+    expected_attention = Glm5NextTextAttention(config, layer_idx=1).eval()
+    actual_attention = copy.deepcopy(expected_attention)
+    original_forward = actual_attention.forward
+    calls = []
+
+    def recording_forward(**kwargs):
+        calls.append(kwargs["hidden_states"].shape[1])
+        return original_forward(**kwargs)
+
+    actual_attention._streaming_dsa_forward = recording_forward
+    actual_attention.forward = types.MethodType(
+        glm5_next._windowed_dsa_forward, actual_attention
+    )
+    monkeypatch.setenv(glm5_next.DSA_WINDOW_TOKENS_ENV, "4")
+    hidden_states = torch.randn(1, 12, config.hidden_size)
+    attention_mask = torch.ones(1, 12, dtype=torch.bool)
+    _, _, topk_indices = full_attention(hidden_states, attention_mask)
+
+    expected, _, _ = expected_attention(
+        hidden_states,
+        attention_mask,
+        prev_topk_indices=topk_indices,
+    )
+    actual, actual_weights, actual_topk = actual_attention(
+        hidden_states,
+        attention_mask,
+        prev_topk_indices=topk_indices,
+    )
+
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+    assert actual_weights is None
+    assert actual_topk is None
+    assert calls == [4, 4, 4]
+
+
+def test_prepare_streaming_moe_marks_bounded_dsa_runtime(monkeypatch):
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            text_config = _tiny_dsa_config()
+            self.config = type(
+                "RootConfig",
+                (),
+                {"get_text_config": lambda self: text_config},
+            )()
+            self.model = torch.nn.Module()
+            self.model.language_model = torch.nn.Module()
+            layer = torch.nn.Module()
+            layer.attn_hc = Glm5NextTextHyperConnection(text_config)
+            layer.ffn_hc = Glm5NextTextHyperConnection(text_config)
+            layer.self_attn = Glm5NextTextAttention(text_config, layer_idx=0)
+            layer.mlp = torch.nn.Identity()
+            self.model.language_model.layers = torch.nn.ModuleList([layer])
+
+    monkeypatch.setattr(glm5_next, "_BOUND_KDA_BACKEND", "torch")
+    model = Model()
+    glm5_next.prepare_streaming_moe(model)
+    attention = model.model.language_model.layers[0].self_attn
+
+    assert attention._streaming_runtime_policy == "glm5-dsa-windowed-static-v1"
+    assert attention.estimate_streaming_runtime_bytes_per_token(()) > 0
+    assert attention.estimate_streaming_runtime_fixed_bytes(()) >= 1 << 20
+    assert attention.forward.__func__ is glm5_next._windowed_dsa_forward
+    hyper_connection = model.model.language_model.layers[0].attn_hc
+    assert hyper_connection._streaming_runtime_policy == "glm5-hc-windowed-v1"
+    assert hyper_connection.estimate_streaming_runtime_bytes_per_token(()) > 0
+    assert hyper_connection.forward.__func__ is glm5_next._windowed_hc_forward
+
+
+def test_dsa_runtime_estimate_scales_with_query_window():
+    attention = Glm5NextTextAttention(_tiny_dsa_config(), layer_idx=0)
+    assert glm5_next._dsa_cross_bytes_per_query_key(attention) >= (
+        3
+        * attention.indexer.n_heads
+        * torch.float32.itemsize
+        // attention.indexer.index_kpool
+    )
+    short = glm5_next._dsa_runtime_bytes(
+        attention,
+        total_tokens=128,
+        sequence_length=128,
+        window_tokens=4,
+        batch_size=1,
+    )
+    long = glm5_next._dsa_runtime_bytes(
+        attention,
+        total_tokens=128,
+        sequence_length=128,
+        window_tokens=64,
+        batch_size=1,
+    )
+
+    assert long > short
+    assert (
+        glm5_next._dsa_window_tokens(
+            attention,
+            total_tokens=128,
+            sequence_length=128,
+            batch_size=1,
+            available_bytes=short,
+        )
+        <= 4
+    )
+
+
+@torch.no_grad()
+def test_windowed_hyper_connection_matches_full(monkeypatch):
+    torch.manual_seed(17)
+    config = _tiny_dsa_config()
+    config.hc_mult = 2
+    config.hc_sinkhorn_iters = 2
+    config.hc_eps = 1.0e-6
+    expected_hc = Glm5NextTextHyperConnection(config).eval()
+    torch.nn.init.normal_(expected_hc.fn, std=0.02)
+    torch.nn.init.zeros_(expected_hc.base)
+    torch.nn.init.ones_(expected_hc.scale)
+    actual_hc = copy.deepcopy(expected_hc)
+    calls = []
+    original_forward = actual_hc.forward
+
+    def recording_forward(hidden_streams):
+        calls.append(hidden_streams.shape[1])
+        return original_forward(hidden_streams)
+
+    actual_hc._streaming_hc_forward = recording_forward
+    actual_hc.forward = types.MethodType(glm5_next._windowed_hc_forward, actual_hc)
+    monkeypatch.setenv(glm5_next.HC_WINDOW_TOKENS_ENV, "4")
+    hidden_streams = torch.randn(1, 12, config.hc_mult, config.hidden_size)
+
+    expected = expected_hc(hidden_streams)
+    actual = actual_hc(hidden_streams)
+
+    for actual_value, expected_value in zip(actual, expected):
+        torch.testing.assert_close(actual_value, expected_value)
+    assert calls == [4, 4, 4]
+
+
+def test_hyper_connection_window_scales_with_model_shape():
+    config = _tiny_dsa_config()
+    config.hc_mult = 2
+    config.hc_sinkhorn_iters = 2
+    config.hc_eps = 1.0e-6
+    hyper_connection = Glm5NextTextHyperConnection(config)
+    small = glm5_next._hc_window_workspace_bytes(
+        hyper_connection,
+        64,
+        batch_size=1,
+    )
+    long = glm5_next._hc_window_workspace_bytes(
+        hyper_connection,
+        128,
+        batch_size=1,
+    )
+
+    assert long == 2 * small
+    assert (
+        glm5_next._hc_window_tokens(
+            hyper_connection,
+            total_tokens=128,
+            sequence_length=128,
+            batch_size=1,
+            available_bytes=(
+                128 * glm5_next._hc_runtime_bytes_per_token(hyper_connection) + small
+            ),
+        )
+        <= 64
+    )
+
+
 @pytest.fixture
 def glm5_mtp_config():
     return Glm5NextConfig(
@@ -205,7 +443,7 @@ def glm5_mtp_config():
             index_n_heads=2,
             index_topk=4,
             index_kpool=2,
-            layer_types=["indexed_attention"],
+            layer_types=["deepseek_sparse_attention"],
         ),
         vision_config=dict(
             depth=1,

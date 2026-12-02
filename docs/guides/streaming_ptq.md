@@ -592,6 +592,12 @@ this distinction is required for stateful kernels that execute a bounded token
 window. Undeclared modules retain the conservative sum of their Linear
 input/output workspaces. The policy name is part of the EP run fingerprint, so
 changing a backend or its admission model requires a new work directory.
+GLM runtime policies also receive the reusable admitted FX runtime peak,
+excluding boundary storage and cross-device transfer. KDA uses it to size
+recurrent token windows. DSA uses a static K/V and indexer cache plus query
+windows, avoiding both quadratic full-query indexer scores and repeated
+dynamic-cache concatenation. The mHC stream collapse uses the same model-shaped
+budget instead of materializing a full-sequence FP32 broadcast product.
 
 Expert-parallel recipes containing only `GPTQModifier` or
 `QuantizationModifier` use owner-local modifier updates. Each owner updates its
@@ -859,6 +865,11 @@ the actual query/value shape, with aligned OOM backoff. This prevents the
 Transformers reference path from materializing a multi-hundred-GiB decay mask
 without imposing one token threshold on every model. Use
 `--kda-window-tokens` only when a reproducible manual ceiling is required.
+Full DSA layers are bounded independently: each attention leaf keeps its K/V and
+indexer state in a preallocated static cache, then derives a query window from
+the model's head, pool, top-k, hidden, and sequence dimensions plus the live EP
+admission budget. OOM retries rebuild the cache before reducing the query window,
+so a failed partial pass cannot reuse advanced cache state.
 
 When the checkpoint contains a GLM-5.3 MTP layer under
 `model.language_model.layers.<num_hidden_layers>`, streaming loads its weights
