@@ -93,14 +93,12 @@ try:
         Glm5NextTextHyperConnection,
         Glm5NextTextMoE,
         Glm5NextTextRMSNorm,
-        Glm5NextTextRMSNormGated,
     )
 except ImportError:  # pragma: no cover - depends on the installed Transformers
     Glm5NextTextAttention = None
     Glm5NextTextHyperConnection = None
     Glm5NextTextMoE = None
     Glm5NextTextRMSNorm = None
-    Glm5NextTextRMSNormGated = None
     StaticCache = None
 
 
@@ -108,7 +106,6 @@ DSA_WINDOW_TOKENS_ENV = "LLMCOMPRESSOR_DSA_WINDOW_TOKENS"
 HC_WINDOW_TOKENS_ENV = "LLMCOMPRESSOR_HC_WINDOW_TOKENS"
 _LOGGED_DSA_WINDOWS: set[tuple[str, int, int, int]] = set()
 _LOGGED_HC_WINDOWS: set[tuple[str, int, int, int]] = set()
-_LOGGED_GATED_NORM_WINDOWS: set[tuple[str, int, int, int]] = set()
 
 if StaticCache is not None:
 
@@ -398,94 +395,6 @@ def _configured_hc_window_tokens() -> int | None:
     if tokens <= 0:
         raise ValueError(f"{HC_WINDOW_TOKENS_ENV} must be positive")
     return tokens
-
-
-def _gated_norm_workspace_bytes(
-    elements_per_token: int,
-    groups_per_token: int,
-    element_size: int,
-) -> int:
-    return (
-        elements_per_token * (4 * torch.float32.itemsize + element_size)
-        + 4 * groups_per_token * torch.float32.itemsize
-    )
-
-
-def _gated_norm_window_tokens(
-    hidden_states: torch.Tensor,
-    *,
-    available_bytes: int,
-) -> int:
-    sequence_length = hidden_states.shape[1]
-    elements_per_token = hidden_states.numel() // sequence_length
-    workspace_per_token = _gated_norm_workspace_bytes(
-        elements_per_token,
-        elements_per_token // hidden_states.shape[-1],
-        hidden_states.element_size(),
-    )
-    persistent = hidden_states.numel() * hidden_states.element_size()
-    tokens = max(0, available_bytes - persistent) // max(1, workspace_per_token)
-    return min(sequence_length, max(1, tokens))
-
-
-def _windowed_gated_norm_forward(self, hidden_states, gate=None):
-    original_forward = self._streaming_gated_norm_forward
-    if is_fx_tracing():
-        return original_forward(hidden_states, gate)
-    if (
-        hidden_states.ndim < 3
-        or hidden_states.shape[1] == 0
-        or gate is None
-        or gate.shape != hidden_states.shape
-    ):
-        return original_forward(hidden_states, gate)
-
-    available = available_runtime_workspace_bytes(hidden_states)
-    if available is None:
-        return original_forward(hidden_states, gate)
-    sequence_length = hidden_states.shape[1]
-    window_tokens = _gated_norm_window_tokens(
-        hidden_states,
-        available_bytes=available,
-    )
-    while True:
-        output = chunk_output = None
-        try:
-            output = torch.empty_like(hidden_states)
-            for start in range(0, sequence_length, window_tokens):
-                end = min(sequence_length, start + window_tokens)
-                chunk_output = original_forward(
-                    hidden_states[:, start:end],
-                    gate[:, start:end],
-                )
-                output[:, start:end].copy_(chunk_output)
-                chunk_output = None
-            break
-        except torch.OutOfMemoryError:
-            output = chunk_output = None
-            if window_tokens <= 1:
-                raise
-            window_tokens = max(1, window_tokens // 2)
-        if hidden_states.device.type == "cuda":
-            torch.cuda.empty_cache()
-        logger.warning(
-            "GLM5 gated RMSNorm window exceeded live device headroom | "
-            f"retrying with {window_tokens:,} tokens"
-        )
-
-    identity = (
-        str(hidden_states.device),
-        sequence_length,
-        hidden_states.numel() // sequence_length,
-        window_tokens,
-    )
-    if window_tokens < sequence_length and identity not in _LOGGED_GATED_NORM_WINDOWS:
-        _LOGGED_GATED_NORM_WINDOWS.add(identity)
-        logger.info(
-            "GLM5 gated RMSNorm uses token windows | "
-            f"sequence={sequence_length:,} | window={window_tokens:,}"
-        )
-    return output
 
 
 def _hc_runtime_bytes_per_token(hyper_connection: nn.Module) -> int:
@@ -961,21 +870,6 @@ def prepare_streaming_moe(model: nn.Module) -> None:
     def estimate_hc_fixed_runtime(self, _modules):
         return _hc_fixed_runtime_bytes(self)
 
-    def estimate_gated_norm_runtime_per_token(self, _modules):
-        return self._streaming_gated_norm_width * max(
-            torch.float32.itemsize, self.weight.element_size()
-        )
-
-    def estimate_gated_norm_fixed_runtime(self, _modules):
-        return max(
-            1 << 20,
-            _gated_norm_workspace_bytes(
-                self._streaming_gated_norm_width,
-                self._streaming_gated_norm_width // self.weight.numel(),
-                max(torch.float32.itemsize, self.weight.element_size()),
-            ),
-        )
-
     def forward(self, hidden_states):
         residual = hidden_states
         _, topk_weights, topk_indices = self.gate(hidden_states)
@@ -1022,25 +916,6 @@ def prepare_streaming_moe(model: nn.Module) -> None:
                     hyper_connection,
                 )
         attention = getattr(layer, "self_attn", None)
-        gated_norm = getattr(attention, "o_norm", None)
-        if Glm5NextTextRMSNormGated is not None and isinstance(
-            gated_norm, Glm5NextTextRMSNormGated
-        ):
-            gated_norm._streaming_gated_norm_width = (
-                attention.num_heads * attention.head_dim
-            )
-            gated_norm._streaming_runtime_policy = "glm5-gated-rmsnorm-windowed-v1"
-            gated_norm.estimate_streaming_runtime_bytes_per_token = types.MethodType(
-                estimate_gated_norm_runtime_per_token, gated_norm
-            )
-            gated_norm.estimate_streaming_runtime_fixed_bytes = types.MethodType(
-                estimate_gated_norm_fixed_runtime, gated_norm
-            )
-            if not hasattr(gated_norm, "_streaming_gated_norm_forward"):
-                gated_norm._streaming_gated_norm_forward = gated_norm.forward
-                gated_norm.forward = types.MethodType(
-                    _windowed_gated_norm_forward, gated_norm
-                )
         if layer_index in kda_layers and backend in {"torch", "fla", "fusion"}:
             policy = {
                 "torch": "glm5-kda-windowed-native-v1",

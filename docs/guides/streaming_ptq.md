@@ -598,12 +598,6 @@ recurrent token windows. DSA uses a static K/V and indexer cache plus query
 windows, avoiding both quadratic full-query indexer scores and repeated
 dynamic-cache concatenation. The mHC stream collapse uses the same model-shaped
 budget instead of materializing a full-sequence FP32 broadcast product.
-KDA's gated RMSNorm has its own runtime policy, including the full output and
-the minimum FP32 normalization/gating workspace. It sizes token windows from
-the actual input shape and dtype, live allocator capacity, and the admitted
-runtime budget. OOM retries release the partial output and failed window before
-halving the window and rerunning the normalization. Each window calls the
-original token-local RMSNorm and sigmoid implementation.
 
 Expert-parallel recipes containing only `GPTQModifier` or
 `QuantizationModifier` use owner-local modifier updates. Each owner updates its
@@ -876,10 +870,6 @@ indexer state in a preallocated static cache, then derives a query window from
 the model's head, pool, top-k, hidden, and sequence dimensions plus the live EP
 admission budget. OOM retries rebuild the cache before reducing the query window,
 so a failed partial pass cannot reuse advanced cache state.
-The gated RMSNorm window also applies to single-device streaming. Owner-local
-EP includes its policy in admission and the run fingerprint. Long-sequence
-capacity still depends on full-sequence inputs and outputs and on the other
-operators in each traced group.
 
 When the checkpoint contains a GLM-5.3 MTP layer under
 `model.language_model.layers.<num_hidden_layers>`, streaming loads its weights
