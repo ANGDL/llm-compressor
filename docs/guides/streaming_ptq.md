@@ -55,6 +55,9 @@ The subgraph working set includes checkpoint-backed modules called directly and
 modules obtained through FX `get_attr` nodes and passed to another module (for
 example, an embedding passed to an MTP layer). These dependencies are loaded for
 the same lifecycle as the target and restored to meta afterward.
+Module-valued `get_attr` dependencies are rebound from the model in each consuming
+partition. Their weights belong to that partition's working set, so activation
+boundaries contain data while module state follows the target weight lifecycle.
 
 Calibration batches preserve their native Python numeric metadata, including image
 dimensions, frame counts, and floating-point coefficients. These values and tensor

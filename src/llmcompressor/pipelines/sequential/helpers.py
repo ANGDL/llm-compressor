@@ -761,6 +761,16 @@ def partition_graph(model: Module, partitions: list[list[Node]]) -> list[Subgrap
     :return: list of subgraphs in order of execution
     """
     subgraphs = []
+    module_attributes = set()
+    for partition_nodes in partitions:
+        for node in partition_nodes:
+            if node.op != "get_attr":
+                continue
+            try:
+                model.get_submodule(str(node.target))
+            except AttributeError:
+                continue
+            module_attributes.add(node)
 
     # create subgraphs
     for partition_nodes in partitions:
@@ -778,10 +788,19 @@ def partition_graph(model: Module, partitions: list[list[Node]]) -> list[Subgrap
             if input_node not in partition_set and input_node.op
         }
         for input_node in new_input_nodes:
-            node_map[input_node] = graph.placeholder(input_node.name)
+            if input_node in module_attributes:
+                node_map[input_node] = graph.node_copy(
+                    input_node, lambda dependency: node_map[dependency]
+                )
+            else:
+                node_map[input_node] = graph.placeholder(input_node.name)
 
         # add the nodes to subgraph
         for node in partition_nodes:
+            if node in module_attributes and not any(
+                user in partition_set for user in node.users
+            ):
+                continue
             node_map[node] = graph.node_copy(node, lambda n: node_map[n])
 
         # add an output node to collect all subgraph outputs into a dictionary
@@ -789,7 +808,8 @@ def partition_graph(model: Module, partitions: list[list[Node]]) -> list[Subgrap
             output_dict = {
                 node.name: node_map[node]
                 for node in partition_nodes
-                if any(user not in partition_set for user in node.users.keys())
+                if node not in module_attributes
+                and any(user not in partition_set for user in node.users.keys())
             }
             graph.output(output_dict)
 
