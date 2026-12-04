@@ -143,6 +143,15 @@ def test_large_d2h_batch_uses_individual_buffers_and_keeps_stream_ordering(monke
     producer = torch.cuda.Stream(device=0)
     copy_stream = torch.cuda.Stream(device=0)
     carried = torch.ones(2)
+    copy_flags = []
+    original_copy = torch.Tensor.copy_
+
+    def record_copy(target, source, non_blocking=False):
+        if target.device.type == "cpu" and source.is_cuda:
+            copy_flags.append(non_blocking)
+        return original_copy(target, source, non_blocking=non_blocking)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", record_copy)
     with torch.cuda.stream(producer):
         first = expected_first.to("cuda:0") + 3
         second = expected_second.to("cuda:0") + 5
@@ -165,6 +174,7 @@ def test_large_d2h_batch_uses_individual_buffers_and_keeps_stream_ordering(monke
         assert len(transfer._cpu_buffers) == 2
         assert transfer.tensor_count == 2
         assert transfer.total_bytes == 128
+        assert copy_flags == [False, False]
         assert transfer.source_value is None
         assert (
             sum(reservation.committed_bytes for reservation in budget._reservations)
@@ -174,6 +184,31 @@ def test_large_d2h_batch_uses_individual_buffers_and_keeps_stream_ordering(monke
         transfer.close()
     assert not budget._reservations
     assert transfer._cpu_buffers == ()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
+def test_small_d2h_batch_keeps_nonblocking_packed_copies(monkeypatch):
+    copy_flags = []
+    original_copy = torch.Tensor.copy_
+
+    def record_copy(target, source, non_blocking=False):
+        if target.device.type == "cpu" and source.is_cuda:
+            copy_flags.append(non_blocking)
+        return original_copy(target, source, non_blocking=non_blocking)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", record_copy)
+    source = torch.arange(8, device="cuda:0", dtype=torch.float32)
+    stream = torch.cuda.current_stream(source.device)
+    transfer = transfer_tree_to_cpu([source, source], stream=stream)
+    try:
+        assert transfer.event is not None
+        result = transfer.wait()
+        assert result[0] is result[1]
+        torch.testing.assert_close(result[0], torch.arange(8, dtype=torch.float32))
+        assert copy_flags == [True]
+        assert transfer.tensor_count == 1
+    finally:
+        transfer.close()
 
 
 @pytest.mark.skipif(

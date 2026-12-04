@@ -374,6 +374,9 @@ def transfer_tree_to_cpu(
     separate copy stream; CUDA streams do not order each other implicitly.
     Large batches use individual native-dtype buffers to keep artificial
     packed byte tensors within the CUDA-compatible 32-bit indexing range.
+    These copies are blocking on the selected stream: some CUDA-compatible
+    runtimes fail subsequent transfers after oversized nonblocking D2H batches
+    even when their completion events have been synchronized.
     """
 
     tensors = list(_tensors(value))
@@ -423,7 +426,7 @@ def transfer_tree_to_cpu(
         def submit():
             if separate_buffers:
                 for tensor, buffer in zip(device_tensors, cpu_buffers):
-                    buffer.copy_(tensor.detach(), non_blocking=stream is not None)
+                    buffer.copy_(tensor.detach(), non_blocking=False)
                     if stream is not None:
                         tensor.record_stream(stream)
             else:

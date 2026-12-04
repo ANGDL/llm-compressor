@@ -89,13 +89,15 @@ allows larger Qwen or DeepSeek batches to use the capacity their actual outputs
 require.
 Packed D2H byte buffers stay within signed 32-bit indexing. Larger retained
 batches use separate pinned tensors in their native dtypes, preserving aliases,
-the total host reservation, and asynchronous stream ordering without creating
-an oversized artificial byte tensor.
-Integer checkpoint compression uses the reference compressor on a budgeted CPU
-copy of the resident module state. The compressed integer weight is copied back
-to its original device before checkpoint snapshotting. GPTQ updates and activation
-propagation retain their device execution; integer export avoids a device-side
-float-to-INT8 cast after long asynchronous expert workloads.
+the total host reservation, and the selected stream without creating an oversized
+artificial byte tensor. These oversized native-dtype copies are blocking: the
+CUDA-compatible XPU runtime can reject subsequent transfers after nonblocking
+large D2H copies despite successful event and device synchronization. Smaller
+packed batches retain their asynchronous copies. Owners still execute
+independently, and checkpoint writing remains asynchronous.
+Integer checkpoint compression runs on each resident module's original device
+using the existing compressor; it does not stage quantization on CPU and copy
+integer weights back to the accelerator.
 
 ## Class model
 
@@ -740,13 +742,13 @@ the ordinary packing and transfer path. Disk-backed routing inputs do not use
 this cache.
 
 Routed owners batch expert outputs before copying them to pinned CPU storage.
-Each owner retains at most 32 dispatch outputs and reserves up to 512 MiB of
-additional device storage, capped at one eighth of its remaining device budget.
-The copy synchronizes once per batch before splitting results back into their
-original samples. A full batch flushes before the next output is retained.
-Outputs too large to fit twice in the admitted capacity and owners without
-staging headroom use direct synchronous copies, avoiding a pinned allocation
-that cannot amortize multiple outputs. Host staging requires its own admission,
+Each owner retains at most 32 dispatch outputs and grows its device reservation
+according to their actual backing-storage sizes and remaining device budget.
+Packed copies synchronize once per batch before splitting results back into
+their original samples; oversized native-dtype copies block individually on the
+selected stream. A full batch flushes before the next output is retained.
+An output that cannot fit by itself uses a direct synchronous copy. Host staging
+requires its own admission,
 and a failed phase discards unpublished outputs. Dispatch logs report
 `output_flushes` and `output_flush_s` alongside the existing per-expert timings;
 the final flush is included in the window's phase time.
