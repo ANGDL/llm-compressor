@@ -92,9 +92,11 @@ batches use separate pinned tensors in their native dtypes, preserving aliases,
 the total host reservation, and the selected stream without creating an oversized
 artificial byte tensor. These oversized native-dtype copies are blocking: the
 CUDA-compatible XPU runtime can reject subsequent transfers after nonblocking
-large D2H copies despite successful event and device synchronization. Smaller
-packed batches retain their asynchronous copies. Owners still execute
-independently, and checkpoint writing remains asynchronous.
+large D2H copies despite successful event and device synchronization. Packed
+batches use asynchronous copies only for individual tensors at or below a
+conservative 256 MiB copy limit. Larger tensors block even in a one-output tail
+batch; the packed-buffer indexing limit is a separate constraint.
+Owners still execute independently, and checkpoint writing remains asynchronous.
 Integer checkpoint compression runs on each resident module's original device
 using the existing compressor; it does not stage quantization on CPU and copy
 integer weights back to the accelerator.

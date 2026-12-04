@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 _TRANSFER_ALIGNMENT = 256
 _MAX_PACKED_TRANSFER_BYTES = torch.iinfo(torch.int32).max
+_MAX_ASYNC_D2H_BYTES = 256 * 2**20
 
 
 def _align(offset: int) -> int:
@@ -220,7 +221,10 @@ def _pack_async(
         target = (
             buffer.narrow(0, slot.offset, slot.nbytes).view(slot.dtype).view(slot.shape)
         )
-        target.copy_(tensor.detach(), non_blocking=stream is not None)
+        target.copy_(
+            tensor.detach(),
+            non_blocking=stream is not None and slot.nbytes <= _MAX_ASYNC_D2H_BYTES,
+        )
         if stream is not None:
             tensor.record_stream(stream)
 
@@ -377,6 +381,8 @@ def transfer_tree_to_cpu(
     These copies are blocking on the selected stream: some CUDA-compatible
     runtimes fail subsequent transfers after oversized nonblocking D2H batches
     even when their completion events have been synchronized.
+    Packed copies also block when an individual tensor exceeds the conservative
+    asynchronous-copy limit, including large tensors in small tail batches.
     """
 
     tensors = list(_tensors(value))

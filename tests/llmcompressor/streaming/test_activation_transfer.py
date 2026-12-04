@@ -187,7 +187,13 @@ def test_large_d2h_batch_uses_individual_buffers_and_keeps_stream_ordering(monke
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
-def test_small_d2h_batch_keeps_nonblocking_packed_copies(monkeypatch):
+@pytest.mark.parametrize("copy_limit,expected_nonblocking", [(32, True), (31, False)])
+def test_packed_d2h_copy_mode_respects_individual_size(
+    monkeypatch, copy_limit, expected_nonblocking
+):
+    import llmcompressor.streaming.activations.transfer as transfers
+
+    monkeypatch.setattr(transfers, "_MAX_ASYNC_D2H_BYTES", copy_limit, raising=False)
     copy_flags = []
     original_copy = torch.Tensor.copy_
 
@@ -205,7 +211,7 @@ def test_small_d2h_batch_keeps_nonblocking_packed_copies(monkeypatch):
         result = transfer.wait()
         assert result[0] is result[1]
         torch.testing.assert_close(result[0], torch.arange(8, dtype=torch.float32))
-        assert copy_flags == [True]
+        assert copy_flags == [expected_nonblocking]
         assert transfer.tensor_count == 1
     finally:
         transfer.close()
