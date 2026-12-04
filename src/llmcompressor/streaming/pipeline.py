@@ -15,7 +15,12 @@ from typing import Any
 
 import torch
 from compressed_tensors.compressors import compress_module
+from compressed_tensors.compressors.base import BaseCompressor
+from compressed_tensors.compressors.format import infer_module_format
+from compressed_tensors.config import CompressionFormat
+from compressed_tensors.quantization import QuantizationStatus, QuantizationStrategy
 from compressed_tensors.quantization.utils import is_module_quantized
+from compressed_tensors.utils import get_direct_state_dict, replace_direct_state_dict
 
 from llmcompressor.core import LifecycleCallbacks, active_session, create_session
 from llmcompressor.modifiers.quantization.calibration import (
@@ -1036,11 +1041,97 @@ def _can_reuse_calibration_outputs(recipe: Recipe) -> bool:
     return calibration_outputs_reusable(recipe.modifiers)
 
 
-def _compress_modules(modules: Sequence[torch.nn.Module]) -> None:
+def _compress_integer_module_on_cpu(
+    module: torch.nn.Module, host_budget: HostMemoryBudget
+) -> None:
+    """Use reference integer compression and copy its result to the original device."""
+
+    scheme = module.quantization_scheme
+    state = get_direct_state_dict(module)
+    weight = state["weight"]
+    elements = weight.numel()
+    if (
+        scheme.weights.strategy == QuantizationStrategy.BLOCK
+        and scheme.weights.block_structure is not None
+    ):
+        block_rows, block_columns = scheme.weights.block_structure
+        rows, columns = weight.shape[-2:]
+        elements = (
+            prod(weight.shape[:-2])
+            * ((rows + block_rows - 1) // block_rows)
+            * block_rows
+            * ((columns + block_columns - 1) // block_columns)
+            * block_columns
+        )
+    source_bytes = sum(
+        value.nbytes for value in state.values() if isinstance(value, torch.Tensor)
+    )
+    required = source_bytes + 4 * elements * torch.float32.itemsize
+    device_context = (
+        torch.cuda.device(weight.device) if weight.is_cuda else nullcontext()
+    )
+    with (
+        device_context,
+        host_budget.reserve("integer checkpoint compression", required) as reservation,
+    ):
+        cpu_state = {
+            name: (
+                value.detach().to(device="cpu", copy=True)
+                if isinstance(value, torch.Tensor)
+                else value
+            )
+            for name, value in state.items()
+        }
+        reservation.commit(source_bytes)
+        scheme.format = CompressionFormat.int_quantized
+        compressor = BaseCompressor.get_value_from_registry(scheme.format.value)
+        compressed = compressor.compress(cpu_state, scheme)
+        reservation.commit(
+            sum(
+                value.nbytes
+                for name, value in compressed.items()
+                if isinstance(value, torch.Tensor)
+                and (name not in cpu_state or value is not cpu_state[name])
+            )
+        )
+        device_state = {}
+        for name, value in compressed.items():
+            if name in cpu_state and value is cpu_state[name]:
+                device_state[name] = state[name]
+            else:
+                original = state.get(name)
+                device = (
+                    original.device
+                    if isinstance(original, torch.Tensor)
+                    else weight.device
+                )
+                device_state[name] = value.to(device=device)
+        replace_direct_state_dict(module, device_state)
+        module.quantization_status = QuantizationStatus.COMPRESSED
+
+
+def _compress_modules(
+    modules: Sequence[torch.nn.Module], *, host_budget: HostMemoryBudget | None = None
+) -> None:
     for module in modules:
         if is_module_quantized(module):
             set_quantization_scale_dtype(module)
-            compress_module(module)
+            scheme = module.quantization_scheme
+            format_name = CompressionFormat(
+                scheme.format or infer_module_format(type(module), scheme)
+            )
+            weight = getattr(module, "weight", None)
+            if (
+                format_name == CompressionFormat.int_quantized
+                and isinstance(weight, torch.Tensor)
+                and not weight.is_meta
+                and weight.device.type != "cpu"
+            ):
+                if host_budget is None:
+                    host_budget = HostMemoryBudget()
+                _compress_integer_module_on_cpu(module, host_budget)
+            else:
+                compress_module(module)
 
 
 def _write_remaining_direct_shards(
@@ -1741,7 +1832,7 @@ def _run_subgraph_streaming_pipeline(
                     written_lock = Lock()
 
                     def save_expert_window(window, loaded, modules):
-                        _compress_modules(modules)
+                        _compress_modules(modules, host_budget=host_budget)
                         saved = _write_loaded_target_direct(
                             direct_writer,
                             loaded,
@@ -2643,7 +2734,7 @@ def _run_subgraph_streaming_pipeline(
                         f"{target_label} | compress weights",
                         device,
                     ):
-                        _compress_modules(resident_modules)
+                        _compress_modules(resident_modules, host_budget=host_budget)
                     with _stage_logger(
                         adapter.model,
                         f"{target_label} | queue checkpoint",

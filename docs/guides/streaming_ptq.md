@@ -91,6 +91,11 @@ Packed D2H byte buffers stay within signed 32-bit indexing. Larger retained
 batches use separate pinned tensors in their native dtypes, preserving aliases,
 the total host reservation, and asynchronous stream ordering without creating
 an oversized artificial byte tensor.
+Integer checkpoint compression uses the reference compressor on a budgeted CPU
+copy of the resident module state. The compressed integer weight is copied back
+to its original device before checkpoint snapshotting. GPTQ updates and activation
+propagation retain their device execution; integer export avoids a device-side
+float-to-INT8 cast after long asynchronous expert workloads.
 
 ## Class model
 
