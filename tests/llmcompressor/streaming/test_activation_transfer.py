@@ -1,9 +1,13 @@
 from dataclasses import dataclass
+from weakref import ref
 
 import pytest
 import torch
 
 from llmcompressor.streaming.activations.transfer import (
+    TreeTransferToCPU,
+    _TransferPlan,
+    _unpack,
     transfer_tree,
     transfer_tree_to_cpu,
 )
@@ -89,6 +93,87 @@ def test_transfer_tree_to_cpu_keeps_cpu_values():
     assert transfer.total_bytes == 0
     transfer.close()
     assert transfer.value is None
+
+
+def test_preallocated_transfer_leaves_preserve_nested_aliases():
+    source = torch.arange(8)
+    copied = source.clone()
+    carried = torch.ones(2)
+    value = {
+        "pair": [source, source],
+        "box": TensorBox(source, "alias"),
+        "cpu": carried,
+    }
+
+    result = _unpack(value, torch.empty(0), _TransferPlan({}), {id(source): copied})
+
+    assert result["pair"][0] is copied
+    assert result["pair"][1] is copied
+    assert result["box"].value is copied
+    assert result["cpu"] is carried
+
+
+def test_d2h_close_releases_all_individual_staging_buffers():
+    buffers = (torch.ones(4), torch.zeros(5))
+    references = tuple(ref(buffer) for buffer in buffers)
+    transfer = TreeTransferToCPU(
+        value=list(buffers),
+        source_value=None,
+        cpu_buffer=buffers[0],
+        event=None,
+        tensor_count=2,
+        total_bytes=36,
+        _cpu_buffers=buffers,
+    )
+    del buffers
+
+    transfer.close()
+
+    assert transfer._cpu_buffers == ()
+    assert all(reference() is None for reference in references)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
+def test_large_d2h_batch_uses_individual_buffers_and_keeps_stream_ordering(monkeypatch):
+    import llmcompressor.streaming.activations.transfer as transfers
+
+    monkeypatch.setattr(transfers, "_MAX_PACKED_TRANSFER_BYTES", 64)
+    expected_first = torch.arange(16, dtype=torch.float32)
+    expected_second = torch.arange(8, dtype=torch.int64)
+    producer = torch.cuda.Stream(device=0)
+    copy_stream = torch.cuda.Stream(device=0)
+    carried = torch.ones(2)
+    with torch.cuda.stream(producer):
+        first = expected_first.to("cuda:0") + 3
+        second = expected_second.to("cuda:0") + 5
+    value = {"pair": [first, first], "box": TensorBox(second, "copied"), "cpu": carried}
+    budget = HostMemoryBudget(
+        safety_reserve_bytes=0,
+        system_available=lambda: 2**20,
+        cgroup_available=lambda: None,
+    )
+    transfer = transfer_tree_to_cpu(
+        value, stream=copy_stream, wait_stream=producer, host_budget=budget
+    )
+    try:
+        result = transfer.wait()
+        assert result["pair"][0] is result["pair"][1]
+        assert result["cpu"] is carried
+        torch.testing.assert_close(result["pair"][0], expected_first + 3)
+        torch.testing.assert_close(result["box"].value, expected_second + 5)
+        assert all(buffer.is_pinned() for buffer in transfer._cpu_buffers)
+        assert len(transfer._cpu_buffers) == 2
+        assert transfer.tensor_count == 2
+        assert transfer.total_bytes == 128
+        assert transfer.source_value is None
+        assert (
+            sum(reservation.committed_bytes for reservation in budget._reservations)
+            == 128
+        )
+    finally:
+        transfer.close()
+    assert not budget._reservations
+    assert transfer._cpu_buffers == ()
 
 
 @pytest.mark.skipif(

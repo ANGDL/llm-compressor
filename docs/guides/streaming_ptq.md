@@ -87,6 +87,10 @@ capacity; only an output that cannot fit by itself is copied directly to CPU.
 This keeps the policy independent of a model-specific absolute threshold and
 allows larger Qwen or DeepSeek batches to use the capacity their actual outputs
 require.
+Packed D2H byte buffers stay within signed 32-bit indexing. Larger retained
+batches use separate pinned tensors in their native dtypes, preserving aliases,
+the total host reservation, and asynchronous stream ordering without creating
+an oversized artificial byte tensor.
 
 ## Class model
 

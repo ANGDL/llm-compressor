@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from ..loading.host_memory import HostMemoryBudget
 
 _TRANSFER_ALIGNMENT = 256
+_MAX_PACKED_TRANSFER_BYTES = torch.iinfo(torch.int32).max
 
 
 def _align(offset: int) -> int:
@@ -85,7 +86,7 @@ class TreeTransfer:
 
 @dataclass
 class TreeTransferToCPU:
-    """A coalesced device-to-host transfer for one nested tensor value."""
+    """A device-to-host transfer with bounded packed staging buffers."""
 
     value: Any
     source_value: Any
@@ -94,6 +95,7 @@ class TreeTransferToCPU:
     tensor_count: int
     total_bytes: int
     _reservations: ExitStack | None = None
+    _cpu_buffers: tuple[torch.Tensor, ...] = ()
 
     def wait(self) -> Any:
         if self.event is not None:
@@ -109,6 +111,7 @@ class TreeTransferToCPU:
             self.value = None
             self.source_value = None
             self.cpu_buffer = None
+            self._cpu_buffers = ()
             self.event = None
             if self._reservations is not None:
                 self._reservations.close()
@@ -230,6 +233,8 @@ def _unpack(
 ) -> Any:
     if isinstance(value, torch.Tensor):
         identity = id(value)
+        if identity in memo:
+            return memo[identity]
         if identity not in plan.slots:
             return value
         if identity not in memo:
@@ -362,11 +367,13 @@ def transfer_tree_to_cpu(
     host_budget: HostMemoryBudget | None = None,
     owner: str = "packed D2H",
 ) -> TreeTransferToCPU:
-    """Copy tensors from one device into one pinned buffer, retaining CPU leaves.
+    """Copy device tensors into pinned storage while retaining CPU leaves.
 
     ``wait_stream`` orders the copy after work already queued on that stream.
     Producers that run on the current stream must pass it when ``stream`` is a
     separate copy stream; CUDA streams do not order each other implicitly.
+    Large batches use individual native-dtype buffers to keep artificial
+    packed byte tensors within the CUDA-compatible 32-bit indexing range.
     """
 
     tensors = list(_tensors(value))
@@ -376,19 +383,54 @@ def transfer_tree_to_cpu(
 
     plan = _TransferPlan({})
     _collect(device_tensors, plan, expected_device=device_tensors[0].device)
+    device_tensors = list({id(tensor): tensor for tensor in device_tensors}.values())
+    separate_buffers = plan.total_bytes > _MAX_PACKED_TRANSFER_BYTES
+    total_bytes = (
+        sum(slot.nbytes for slot in plan.slots.values())
+        if separate_buffers
+        else plan.total_bytes
+    )
 
     with ExitStack() as reservations:
         host_reservation = (
-            reservations.enter_context(host_budget.reserve(owner, plan.total_bytes))
+            reservations.enter_context(host_budget.reserve(owner, total_bytes))
             if host_budget is not None
             else None
         )
-        cpu_buffer = torch.empty(plan.total_bytes, dtype=torch.uint8, pin_memory=True)
+        if separate_buffers:
+            cpu_buffers = tuple(
+                torch.empty(
+                    tensor.shape,
+                    dtype=tensor.dtype,
+                    device="cpu",
+                    pin_memory=True,
+                )
+                for tensor in device_tensors
+            )
+            memo = {
+                id(tensor): buffer
+                for tensor, buffer in zip(device_tensors, cpu_buffers)
+            }
+            reconstructed = _unpack(value, cpu_buffers[0], _TransferPlan({}), memo)
+        else:
+            cpu_buffers = (
+                torch.empty(total_bytes, dtype=torch.uint8, pin_memory=True),
+            )
+            reconstructed = _unpack(value, cpu_buffers[0], plan, {})
         if host_reservation is not None:
-            host_reservation.commit(plan.total_bytes)
-        reconstructed = _unpack(value, cpu_buffer, plan, {})
+            host_reservation.commit(total_bytes)
+
+        def submit():
+            if separate_buffers:
+                for tensor, buffer in zip(device_tensors, cpu_buffers):
+                    buffer.copy_(tensor.detach(), non_blocking=stream is not None)
+                    if stream is not None:
+                        tensor.record_stream(stream)
+            else:
+                _pack_async(device_tensors, cpu_buffers[0], plan, stream)
+
         if stream is None:
-            _pack_async(device_tensors, cpu_buffer, plan, None)
+            submit()
             event = None
         else:
             with torch.cuda.stream(stream):
@@ -396,7 +438,7 @@ def transfer_tree_to_cpu(
                     stream.wait_stream(wait_stream)
                 event = torch.cuda.Event()
                 try:
-                    _pack_async(device_tensors, cpu_buffer, plan, stream)
+                    submit()
                     event.record(stream)
                 except BaseException:
                     stream.synchronize()
@@ -404,9 +446,10 @@ def transfer_tree_to_cpu(
         return TreeTransferToCPU(
             reconstructed,
             value,
-            cpu_buffer,
+            cpu_buffers[0],
             event,
             len(plan.slots),
-            plan.total_bytes,
+            total_bytes,
             reservations.pop_all(),
+            cpu_buffers,
         )
