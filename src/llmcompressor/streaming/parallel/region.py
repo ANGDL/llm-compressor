@@ -362,7 +362,7 @@ class ExpertRegionGraph:
         if not calls or any(
             not plan.is_expert(root)
             for node in graph.nodes
-            for root in get_node_roots(node)
+            for root in get_node_roots(node, model)
         ):
             raise UnsupportedExpertRegion("region contains non-expert module execution")
         if any(

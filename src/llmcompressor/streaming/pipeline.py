@@ -803,7 +803,7 @@ def _runtime_module_groups(model, subgraphs):
     groups = []
     for subgraph in subgraphs:
         for node in subgraph.graph.nodes:
-            roots = get_node_roots(node)
+            roots = get_node_roots(node, model)
             if not roots:
                 continue
             modules = tuple(

@@ -58,6 +58,8 @@ the same lifecycle as the target and restored to meta afterward.
 Module-valued `get_attr` dependencies are rebound from the model in each consuming
 partition. Their weights belong to that partition's working set, so activation
 boundaries contain data while module state follows the target weight lifecycle.
+These module dependencies also participate in sequential ownership and runtime
+admission, keeping them scoped to their consuming partitions.
 
 Calibration batches preserve their native Python numeric metadata, including image
 dimensions, frame counts, and floating-point coefficients. These values and tensor

@@ -70,14 +70,17 @@ class Subgraph:
     def _subgraph_module_names(self, model: Module, recurse: bool = True) -> list[str]:
         """
         Qualified names of the modules owned by this subgraph, in graph order. Owned
-        modules are `call_module` targets plus modules recorded by the tracer as having
-        run inside a node (see `INVOKED_SUBMODULES_META_KEY`), optionally including
-        their descendants. Names which do not exist in `model` raise
+        modules are `call_module` targets, module-valued `get_attr` dependencies,
+        and modules recorded by the tracer as having run inside a node (see
+        `INVOKED_SUBMODULES_META_KEY`), optionally including their descendants.
+        Names which do not exist in `model` raise
         """
         ordered_names: list[str] = []
         seen_modules: set[Module] = set()
 
-        targets = [root for node in self.graph.nodes for root in get_node_roots(node)]
+        targets = [
+            root for node in self.graph.nodes for root in get_node_roots(node, model)
+        ]
         for target in targets:
             module = model.get_submodule(target)
             named_modules = module.named_modules() if recurse else [("", module)]
@@ -470,14 +473,23 @@ def partition_subgraphs(
     return subgraphs
 
 
-def get_node_roots(node: Node) -> list[str]:
+def get_node_roots(node: Node, model: Module | None = None) -> list[str]:
     """
     :param node: node of a traced graph
-    :return: names of the module a node calls and of the modules recorded as run
-        inside it (see `INVOKED_SUBMODULES_META_KEY`), not including their descendants
+    :param model: optional model for resolving module-valued attribute dependencies
+    :return: names of module dependencies, calls, and modules recorded as run
+        inside a node (see `INVOKED_SUBMODULES_META_KEY`), without descendants
     """
     roots = [node.target] if node.op == "call_module" else []
-    return roots + list(node.meta.get(INVOKED_SUBMODULES_META_KEY, ()))
+    if model is not None and node.op == "get_attr":
+        try:
+            model.get_submodule(str(node.target))
+        except AttributeError:
+            pass
+        else:
+            roots.append(str(node.target))
+    recorded = node.meta.get(INVOKED_SUBMODULES_META_KEY, ())
+    return list(dict.fromkeys((*roots, *recorded)))
 
 
 def get_node_modules(model: Module, node: Node) -> list[str]:
@@ -490,7 +502,7 @@ def get_node_modules(model: Module, node: Node) -> list[str]:
     :return: module names
     """
     names = []
-    for root in get_node_roots(node):
+    for root in get_node_roots(node, model):
         for relative_name, _ in model.get_submodule(root).named_modules():
             names.append(f"{root}.{relative_name}" if relative_name else root)
 

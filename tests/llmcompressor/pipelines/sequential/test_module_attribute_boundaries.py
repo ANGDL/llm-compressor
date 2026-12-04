@@ -4,7 +4,7 @@ from safetensors.torch import save_file
 from torch import nn
 from torch.fx import Graph
 
-from llmcompressor.pipelines.sequential.helpers import partition_graph
+from llmcompressor.pipelines.sequential.helpers import get_node_roots, partition_graph
 from llmcompressor.streaming import (
     DiskBoundaryActivationStore,
     InMemoryBoundaryActivationStore,
@@ -88,11 +88,13 @@ def test_rebound_module_attributes_keep_checkpoint_weight_ownership(tmp_path):
         reference.second(convolution(reference.conv, reference.first(data))),
     )
     assert session.plan(subgraphs[0]).module_names == ()
+    assert "conv" not in subgraphs[0].submodule_dict(model)
     values = {"value": data}
     for subgraph in subgraphs:
         plan = session.plan(subgraph)
         if any(node.op == "call_module" for node in subgraph.graph.nodes):
             assert "conv" in plan.module_names
+            assert "conv" in subgraph.submodule_dict(model)
         with session.loaded_plan(plan, device="cpu", dtype=torch.float32):
             values.update(
                 subgraph.forward(
@@ -101,3 +103,12 @@ def test_rebound_module_attributes_keep_checkpoint_weight_ownership(tmp_path):
             )
         assert all(parameter.is_meta for parameter in model.parameters())
     torch.testing.assert_close(values["result"], expected)
+
+
+def test_module_attribute_roots_preserve_tensor_attribute_semantics():
+    model = ModuleAttributeModel()
+    graph = Graph()
+    module = graph.get_attr("conv")
+    weight = graph.get_attr("conv.weight")
+    assert get_node_roots(module, model) == ["conv"]
+    assert get_node_roots(weight, model) == []
