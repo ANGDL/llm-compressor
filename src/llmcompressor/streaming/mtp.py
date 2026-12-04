@@ -52,6 +52,8 @@ class StreamingMTPWrapper:
     Native special models that already expose ``model.mtp`` are returned
     untouched.  The wrapper only constructs upstream ``MtpModel`` when the
     base model declares MTP but has not attached it yet.
+    Models declaring ``streaming_mtp_passthrough`` preserve source MTP tensors
+    without constructing unused prediction modules during calibration.
     """
 
     attached: bool
@@ -60,7 +62,11 @@ class StreamingMTPWrapper:
 
     @classmethod
     def attach(cls, model: nn.Module) -> StreamingMTPWrapper:
-        if hasattr(model, "mtp") or not _declares_mtp(model):
+        if (
+            getattr(model, "streaming_mtp_passthrough", False)
+            or hasattr(model, "mtp")
+            or not _declares_mtp(model)
+        ):
             return cls(attached=False)
         try:
             config = get_mtp_config(model)

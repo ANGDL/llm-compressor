@@ -119,15 +119,6 @@ def model_with_ple(type_name):
     return model
 
 
-@pytest.fixture
-def unpinned_allocator(monkeypatch):
-    monkeypatch.setattr(
-        adapter,
-        "_allocate_cpu_tensor",
-        lambda shape, dtype: torch.empty(shape, dtype=dtype, device="cpu"),
-    )
-
-
 @pytest.mark.parametrize(
     "model_type,embedding_type",
     [
@@ -137,7 +128,7 @@ def unpinned_allocator(monkeypatch):
 )
 @pytest.mark.parametrize("cpu_ple", [False, True])
 def test_model_factory_preserves_meta_init_and_cpu_ple(
-    tmp_path, monkeypatch, unpinned_allocator, model_type, embedding_type, cpu_ple
+    tmp_path, monkeypatch, model_type, embedding_type, cpu_ple
 ):
     first = torch.arange(6, dtype=torch.bfloat16).reshape(2, 3)
     last = first + 6
@@ -162,6 +153,7 @@ def test_model_factory_preserves_meta_init_and_cpu_ple(
         config,
     )
     from_config.assert_called_once_with(config)
+    assert model.streaming_mtp_passthrough is True
     assert all(parameter.is_meta for parameter in model.parameters())
     embedding = model.get_submodule(f"{PLE}.ngram_embedding")
     if cpu_ple:

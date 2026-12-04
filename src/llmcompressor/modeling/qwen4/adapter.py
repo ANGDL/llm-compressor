@@ -17,6 +17,8 @@ from llmcompressor.streaming.checkpoint import (
 )
 from llmcompressor.streaming.materialization import CastWeightMaterializer
 
+from .attention import install_grouped_gated_delta_rule
+
 QWEN4_MODEL_TYPES = {"qwen4_exp", "qwen4_moe"}
 QWEN4_PLE_EMBEDDING_TYPES = {
     "Qwen4ExpTextNGramEmbedding",
@@ -148,6 +150,8 @@ class Qwen4FusedExpertMaterializer(CastWeightMaterializer):
 
 
 def _allocate_cpu_tensor(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+    if not torch.cuda.is_available():
+        return torch.empty(shape, dtype=dtype, device="cpu")
     try:
         return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
     except RuntimeError:
@@ -227,6 +231,8 @@ def create_qwen4_model(
     if cpu_ple_embeddings and checkpoint is None:
         raise ValueError("CPU PLE embeddings require a source checkpoint")
     model = AutoModelForImageTextToText.from_config(config)
+    model.streaming_mtp_passthrough = True
+    install_grouped_gated_delta_rule(model)
     if cpu_ple_embeddings:
         install_cpu_ple_embeddings(model, checkpoint)
     return model
