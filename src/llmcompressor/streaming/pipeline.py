@@ -67,6 +67,7 @@ from .execution import (
     FrozenCalibrationInputs,
     StreamingExecutionDescriptor,
     describe_streaming_execution,
+    fingerprint_execution_graph,
     freeze_calibration_inputs,
 )
 from .loading import HostMemoryBudget, HostMemoryError, SubgraphPrefetcher
@@ -103,11 +104,13 @@ from .parallel import (
     partition_modules_by_owner,
 )
 from .parallel.expert import ExpertParallelExecutor, ExpertParallelPlan
+from .parallel.output_projection import ProjectedExpertOutput
 from .parallel.region import (
     ExpertRegionGraph,
     UnsupportedExpertRegion,
     coalesce_expert_regions,
     execute_expert_region,
+    plan_expert_output_projections,
     profile_expert_region,
 )
 from .parallel.route_cache import ExpertRouteCache
@@ -215,6 +218,15 @@ def _boundary_token_count(
     *,
     max_sequence_length: int | None = None,
 ) -> int:
+    if isinstance(value, ProjectedExpertOutput):
+        tensor = value.values
+        if value.full_shape is not None:
+            tensor = torch.empty(
+                value.full_shape, dtype=value.values.dtype, device="meta"
+            )
+        return _boundary_token_count(
+            tensor, name, max_sequence_length=max_sequence_length
+        )
     if isinstance(value, torch.Tensor):
         count = _tensor_token_count(value, name)
         return (
@@ -252,6 +264,8 @@ def _boundary_token_count(
 
 
 def _boundary_nbytes(value: Any) -> int:
+    if isinstance(value, ProjectedExpertOutput):
+        return value.values.nbytes
     if isinstance(value, torch.Tensor):
         return value.nbytes
     if isinstance(value, Mapping):
@@ -1338,8 +1352,20 @@ def _run_subgraph_streaming_pipeline(
         and len(recipe.modifiers) == 1
         else None
     )
+    output_projections = {}
     if getattr(window_adapter, "supports_independent_expert_windows", False):
         target_groups = coalesce_expert_regions(adapter, expert_parallel)
+        output_projections = plan_expert_output_projections(
+            adapter, target_groups, expert_parallel
+        )
+        if output_projections:
+            execution = replace(
+                execution,
+                graph_fingerprint=fingerprint_execution_graph(
+                    (adapter.prefix, *adapter.target_subgraphs)
+                ),
+            )
+            adapter.execution = execution
     run_fingerprint = _initialize_run(
         checkpoint=checkpoint,
         artifact_dir=artifact_dir,
@@ -1594,12 +1620,15 @@ def _run_subgraph_streaming_pipeline(
 
             @lru_cache(maxsize=2)
             def region_for_group(index):
-                return _build_expert_region_for_group(
+                graph = _build_expert_region_for_group(
                     adapter,
                     window_adapter,
                     expert_parallel,
                     target_groups[index],
                 )
+                if graph is not None:
+                    graph.output_projection = output_projections.get(index)
+                return graph
 
             def submit_ep_prefetch(index, plan, headroom_bytes):
                 nonlocal prefetch_pending

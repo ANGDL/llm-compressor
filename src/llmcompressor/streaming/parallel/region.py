@@ -6,7 +6,7 @@ from collections import deque
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
-from math import ceil
+from math import ceil, prod
 from threading import Lock
 from time import perf_counter
 
@@ -38,6 +38,7 @@ from .load_balance import (
     plan_resident_windows,
     plan_staging_bytes,
 )
+from .output_projection import ExpertOutputProjection, ProjectedExpertOutput
 from .placement import PlacementEntry, PlacementPlan
 from .route_cache import is_cacheable_route
 from .token_budget import select_token_capacity
@@ -336,6 +337,7 @@ class ExpertRegionGraph:
     consumed: set[str]
     calls: tuple[Node, ...]
     required: dict[str, tuple[Node, ...]]
+    output_projection: ExpertOutputProjection | None = None
 
     def __post_init__(self):
         self._calls_by_name = {str(call.target): call for call in self.calls}
@@ -560,6 +562,28 @@ def coalesce_expert_regions(adapter, plan):
             groups.append(tuple(ordinary))
     flush()
     return tuple(groups)
+
+
+def plan_expert_output_projections(adapter, groups, plan):
+    projections = {}
+    for index, group in enumerate(groups[:-1]):
+        try:
+            producer = ExpertRegionGraph.build(
+                adapter.model,
+                plan,
+                tuple(adapter.target_subgraphs[target] for target in group),
+            )
+        except UnsupportedExpertRegion:
+            continue
+        consumers = tuple(
+            adapter.target_subgraphs[target] for target in groups[index + 1]
+        )
+        consumer, _consumed = _join_subgraphs(consumers)
+        projection = ExpertOutputProjection.build(producer, consumer, consumers)
+        if projection is not None:
+            projection.apply()
+            projections[index] = projection
+    return projections
 
 
 @dataclass(frozen=True)
@@ -1002,6 +1026,24 @@ def execute_expert_region(
     result_reservations = []
     result_lock = Lock()
     combine_state = ExitStack()
+    projection_cache = None
+    if propagate and graph.output_projection is not None:
+        projection_cache = graph.output_projection.prepare(
+            adapter.model,
+            boundaries,
+            boundary_index,
+            batches,
+            profile,
+            host_budget,
+            device_budget,
+            parallel.devices[0],
+        )
+        if projection_cache is not None:
+            combine_state.callback(projection_cache.close)
+        streaming_logger.info(
+            f"{label} | EP output row projection | "
+            f"experts={len(projection_cache.names) if projection_cache else 0}"
+        )
     save_context = nullcontext() if async_save else Lock()
     combine = None
     call_names = {}
@@ -1218,9 +1260,11 @@ def execute_expert_region(
         tokens = 0
         device = parallel.device_for(name)
         borrow_inputs = name in borrowed_experts
+        project_output = None
 
         def submit():
             nonlocal entries, lengths, segments, samples, tokens
+            nonlocal project_output
             if not entries:
                 return
             submit_started = perf_counter()
@@ -1260,6 +1304,31 @@ def execute_expert_region(
                 if phase_stats is not None:
                     phase_stats["forward_s"] += perf_counter() - forward_started
                 if capture:
+                    frame = None
+                    if project_output is None:
+                        project_output = False
+                        if (
+                            projection_cache is not None
+                            and name in projection_cache.names
+                            and isinstance(result, torch.Tensor)
+                            and result.ndim > 0
+                            and result.shape[0] == sum(lengths)
+                            and sum(
+                                projection_cache.rows[batch, name].numel()
+                                for batch in batches
+                            )
+                            < profile.token_counts[name]
+                        ):
+                            maximum = projection_cache.maximum_rows(
+                                name, capacity, batches, profile.batch_counts[name]
+                            )
+                            required = maximum * (16 * prod(result.shape[1:]) + 8)
+                            if not output_batch._ensure_capacity(required):
+                                output_batch.flush()
+                            project_output = output_batch._ensure_capacity(required)
+                    if project_output:
+                        frame = projection_cache.frame(name, segments, lengths)
+                        result = frame.project(result)
                     reserve_started = perf_counter()
                     size = _tensor_bytes(result)
                     reservation = host_budget.reserve(
@@ -1276,8 +1345,20 @@ def execute_expert_region(
 
                     def consume(copied):
                         split_started = perf_counter()
-                        outputs = _split_result(copied, output_lengths)
-                        pieces.extend(zip(output_segments, outputs))
+                        if frame is None:
+                            outputs = _split_result(copied, output_lengths)
+                            pieces.extend(
+                                (segment, output, None)
+                                for segment, output in zip(output_segments, outputs)
+                            )
+                        else:
+                            outputs = copied.split(frame.lengths, dim=0)
+                            pieces.extend(
+                                (segment, ProjectedExpertOutput(output), positions)
+                                for segment, output, positions in zip(
+                                    output_segments, outputs, frame.positions
+                                )
+                            )
                         if phase_stats is not None:
                             phase_stats["split_s"] += perf_counter() - split_started
 
@@ -1376,21 +1457,56 @@ def execute_expert_region(
 
         def publish():
             by_batch = {}
-            for (batch, offset), output in pieces:
-                by_batch.setdefault(batch, []).append((offset, output))
+            full_rows = dict(zip(batches, profile.batch_counts[name]))
+            for (batch, offset), output, positions in pieces:
+                by_batch.setdefault(batch, []).append((offset, output, positions))
             for batch, outputs in by_batch.items():
-                ordered = [output for _offset, output in sorted(outputs)]
-                if len(ordered) > 1:
+                ordered = sorted(outputs, key=lambda item: item[0])
+                if project_output and len(ordered) > 1:
+                    values = [output.values for _offset, output, _positions in ordered]
+                    total_rows = sum(value.shape[0] for value in values)
                     reservation = host_budget.reserve(
-                        f"{label} concatenate expert output {name}",
-                        _tensor_bytes(ordered),
+                        f"{label} concatenate projected expert output {name}",
+                        2 * _tensor_bytes(values) + 64 * total_rows,
                     )
                     with result_lock:
                         result_reservations.append(reservation)
-                    output = _concatenate(ordered)
+                    positions = torch.cat(
+                        [positions for _offset, _output, positions in ordered]
+                    )
+                    order = positions.argsort(stable=True)
+                    if not torch.equal(
+                        positions.index_select(0, order),
+                        torch.arange(total_rows, dtype=torch.int64),
+                    ):
+                        raise RuntimeError(
+                            "Projected expert output rows are incomplete"
+                        )
+                    combined = torch.cat(values, dim=0).index_select(0, order)
+                    output = ProjectedExpertOutput(combined)
+                    reservation.commit(combined.nbytes)
+                    reservation.release_reserved(reservation.reserved_bytes)
+                elif len(ordered) > 1:
+                    values = [output for _offset, output, _positions in ordered]
+                    reservation = host_budget.reserve(
+                        f"{label} concatenate expert output {name}",
+                        _tensor_bytes(values),
+                    )
+                    with result_lock:
+                        result_reservations.append(reservation)
+                    output = _concatenate(values)
                     reservation.commit(_tensor_bytes(output))
                 else:
-                    output = ordered[0]
+                    output = ordered[0][1]
+                if project_output and (
+                    output.values.shape[0] != projection_cache.rows[batch, name].numel()
+                ):
+                    raise RuntimeError("Projected expert output row count changed")
+                if project_output:
+                    output = ProjectedExpertOutput(
+                        output.values,
+                        (full_rows[batch], *output.values.shape[1:]),
+                    )
                 with result_lock:
                     result_store[batch, name] = output
 

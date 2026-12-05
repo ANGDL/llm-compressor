@@ -123,6 +123,30 @@ Integer checkpoint compression runs on each resident module's original device
 using the existing compressor; it does not stage quantization on CPU and copy
 integer weights back to the accelerator.
 
+### Indexed Expert Output Projection
+
+Owner-local resident windows can avoid offloading unused rows of a full expert
+output. This matters when calibration runs every expert on the full input, but
+the next traced boundary only indexes the rows selected by routing. Eligible
+passthrough outputs are indexed on their owner before D2H; the next boundary
+receives those selected values instead of transferring the full output back to
+the primary device.
+
+All calibration forwards still receive their original input rows. Routing is
+evaluated on the primary device using the original traced operations, and the
+consumer retains its original weighting and accumulation order. Projection does
+not approximate routing or reassociate reductions. Split dispatches restore the
+original selected-row order, including duplicate indices. Logical output shapes
+remain available for token admission, while byte admission counts the physical
+selected values.
+
+This optimization applies to in-memory frontiers with independent expert windows.
+Outputs with other consumers or escaping aliases keep the normal transfer path.
+Unsupported routing metadata, insufficient route-cache admission, or insufficient
+owner staging capacity also retain full outputs. Checkpoint-progress execution
+and ordinary non-EP streaming remain unchanged. Reducing transfer volume does not
+establish full non-expert parallelism or compute/copy overlap.
+
 ## Class model
 
 The following class diagram is the normative implementation contract.

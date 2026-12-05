@@ -1318,6 +1318,89 @@ def test_destination_output_keeps_only_live_inputs():
     assert _select_destination_output(output, None) is output
 
 
+@pytest.mark.parametrize("devices", [("cpu:0", "cpu:1"), ("cuda:0", "cuda:1")])
+def test_pipeline_projects_full_calibration_outputs_before_offload(
+    tmp_path, monkeypatch, devices
+):
+    import sys
+
+    from llmcompressor.pipelines.sequential.helpers import trace_consumed_names
+    from llmcompressor.streaming.parallel.output_projection import (
+        ExpertOutputProjection,
+    )
+
+    original_initialize = PipelineMoE.__init__
+    original_split = _split_target_subgraph
+
+    def initialize(model, **kwargs):
+        original_initialize(model, **kwargs)
+        model.norm = nn.Identity()
+
+    def split(model, graph, targets):
+        slices = original_split(model, graph, targets)
+        trace_consumed_names(slices)
+        return slices
+
+    def full_calibration_subgraph(
+        _route_op=None, *, skip_output=False, hidden_name="hidden"
+    ):
+        graph = Graph()
+        hidden = graph.placeholder(hidden_name)
+        indices = graph.placeholder("indices")
+        full_outputs = [
+            graph.call_module(f"experts.{index}", (hidden,)) for index in range(4)
+        ]
+        weights = graph.call_function(
+            torch.ones_like, (indices,), {"dtype": torch.float32}
+        )
+        grouped = graph.call_function(
+            group_expert_routes,
+            (
+                graph.call_method("unsqueeze", (weights, -1)),
+                graph.call_method("unsqueeze", (indices, -1)),
+                4,
+            ),
+        )
+        output = graph.call_function(torch.zeros_like, (hidden,))
+        for index, full_output in enumerate(full_outputs):
+            route = graph.call_function(select_expert_routes, (grouped, index))
+            rows = graph.call_function(operator.getitem, (route, 0))
+            scales = graph.call_function(operator.getitem, (route, 1))
+            selected = graph.call_function(operator.getitem, (full_output, rows))
+            weighted = graph.call_function(operator.mul, (selected, scales))
+            output = graph.call_method("index_add_", (output, 0, rows, weighted))
+        output = graph.call_module("norm", (output,))
+        graph.output({"result": output})
+        names = {hidden_name, "indices"}
+        return Subgraph(graph, names, names)
+
+    projected = []
+    captured_rows = []
+    original_apply = ExpertOutputProjection.apply
+    original_append = _ExpertOutputBatch.append
+
+    def apply(projection):
+        projected.extend(projection.replacements)
+        return original_apply(projection)
+
+    def append(batch, value, consume):
+        captured_rows.append(value.shape[0])
+        return original_append(batch, value, consume)
+
+    monkeypatch.setattr(PipelineMoE, "__init__", initialize)
+    monkeypatch.setattr(sys.modules[__name__], "subgraph", full_calibration_subgraph)
+    monkeypatch.setattr(sys.modules[__name__], "_split_target_subgraph", split)
+    monkeypatch.setattr(ExpertOutputProjection, "apply", apply)
+    monkeypatch.setattr(_ExpertOutputBatch, "append", append)
+    test_pipeline_uses_routed_windows_and_preserves_downstream_quantization(
+        tmp_path, monkeypatch, devices, False, 2**24, False, False, "gptq", False
+    )
+    assert projected == ["experts.0", "experts.1", "experts.2"]
+    assert sorted(captured_rows) == (
+        [3, 4, 10] if devices[0].startswith("cuda") else [17, 17, 17]
+    )
+
+
 def test_output_storage_bytes_counts_shared_backing_storage_once():
     storage = torch.empty(4096, dtype=torch.uint8)
     assert _output_storage_bytes({"views": [storage[:1], storage[1:2]]}) == 4096
