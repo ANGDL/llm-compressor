@@ -108,6 +108,16 @@ full-size asynchronous copy path. Pending errors, other error codes, failed
 chunks, and completion-event errors propagate rather than being suppressed.
 Copies without a selected stream remain blocking. The packed-buffer indexing
 limit is a separate constraint.
+The retry decision is made for each copy: a rejection does not switch future
+copies permanently to chunks. The warning is deduplicated and must not be used
+as a retry counter. Rejected submissions and chunk dispatch add overhead; this
+compatibility path is not a throughput guarantee.
+Expert output batches currently wait for their completion event before publishing
+CPU outputs. Asynchronous submission therefore does not establish overlap between
+an owner's output flush and its subsequent computation. Flush timing includes
+allocation, submission, queued work, event waiting, and output consumption, not
+just DMA time. Owner-local expert parallelism also does not distribute ordinary
+non-expert boundaries across all owner devices.
 Owners still execute independently, and checkpoint writing remains asynchronous.
 Integer checkpoint compression runs on each resident module's original device
 using the existing compressor; it does not stage quantization on CPU and copy
