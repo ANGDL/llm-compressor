@@ -10,7 +10,6 @@ Quantization examples for Qwen3.8's Flash sparse MoE model.
 ## Examples
 
 - [NVFP4 Example](nvfp4-example.md)
-- [Streaming W8A8 / Mixed W4A8 Example](streaming-wna8-example.md)
 
 ## Pre-quantized Checkpoints
 
