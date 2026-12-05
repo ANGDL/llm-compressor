@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from ._copy import copy_async_d2h
 from .store import _tensors
 
 if TYPE_CHECKING:
@@ -17,7 +18,6 @@ if TYPE_CHECKING:
 
 _TRANSFER_ALIGNMENT = 256
 _MAX_PACKED_TRANSFER_BYTES = torch.iinfo(torch.int32).max
-_MAX_ASYNC_D2H_BYTES = 256 * 2**20
 
 
 def _align(offset: int) -> int:
@@ -221,12 +221,11 @@ def _pack_async(
         target = (
             buffer.narrow(0, slot.offset, slot.nbytes).view(slot.dtype).view(slot.shape)
         )
-        target.copy_(
-            tensor.detach(),
-            non_blocking=stream is not None and slot.nbytes <= _MAX_ASYNC_D2H_BYTES,
-        )
         if stream is not None:
+            copy_async_d2h(target, tensor.detach())
             tensor.record_stream(stream)
+        else:
+            target.copy_(tensor.detach(), non_blocking=False)
 
 
 def _unpack(
@@ -378,11 +377,9 @@ def transfer_tree_to_cpu(
     separate copy stream; CUDA streams do not order each other implicitly.
     Large batches use individual native-dtype buffers to keep artificial
     packed byte tensors within the CUDA-compatible 32-bit indexing range.
-    These copies are blocking on the selected stream: some CUDA-compatible
-    runtimes fail subsequent transfers after oversized nonblocking D2H batches
-    even when their completion events have been synchronized.
-    Packed copies also block when an individual tensor exceeds the conservative
-    asynchronous-copy limit, including large tensors in small tail batches.
+    Both buffer layouts submit full-size asynchronous copies on ``stream``.
+    Rejected submissions on the CUDA-compatible XPU runtime retry in bounded
+    asynchronous chunks on that same stream. Without a stream, copies block.
     """
 
     tensors = list(_tensors(value))
@@ -432,9 +429,11 @@ def transfer_tree_to_cpu(
         def submit():
             if separate_buffers:
                 for tensor, buffer in zip(device_tensors, cpu_buffers):
-                    buffer.copy_(tensor.detach(), non_blocking=False)
                     if stream is not None:
+                        copy_async_d2h(buffer, tensor.detach())
                         tensor.record_stream(stream)
+                    else:
+                        buffer.copy_(tensor.detach(), non_blocking=False)
             else:
                 _pack_async(device_tensors, cpu_buffers[0], plan, stream)
 

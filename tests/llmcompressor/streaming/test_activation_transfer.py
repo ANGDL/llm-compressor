@@ -143,15 +143,14 @@ def test_large_d2h_batch_uses_individual_buffers_and_keeps_stream_ordering(monke
     producer = torch.cuda.Stream(device=0)
     copy_stream = torch.cuda.Stream(device=0)
     carried = torch.ones(2)
-    copy_flags = []
-    original_copy = torch.Tensor.copy_
+    submissions = []
+    original_copy = transfers.copy_async_d2h
 
-    def record_copy(target, source, non_blocking=False):
-        if target.device.type == "cpu" and source.is_cuda:
-            copy_flags.append(non_blocking)
-        return original_copy(target, source, non_blocking=non_blocking)
+    def record_copy(target, source):
+        submissions.append(source.nbytes)
+        return original_copy(target, source)
 
-    monkeypatch.setattr(torch.Tensor, "copy_", record_copy)
+    monkeypatch.setattr(transfers, "copy_async_d2h", record_copy)
     with torch.cuda.stream(producer):
         first = expected_first.to("cuda:0") + 3
         second = expected_second.to("cuda:0") + 5
@@ -174,7 +173,7 @@ def test_large_d2h_batch_uses_individual_buffers_and_keeps_stream_ordering(monke
         assert len(transfer._cpu_buffers) == 2
         assert transfer.tensor_count == 2
         assert transfer.total_bytes == 128
-        assert copy_flags == [False, False]
+        assert submissions == [64, 64]
         assert transfer.source_value is None
         assert (
             sum(reservation.committed_bytes for reservation in budget._reservations)
@@ -187,22 +186,22 @@ def test_large_d2h_batch_uses_individual_buffers_and_keeps_stream_ordering(monke
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
-@pytest.mark.parametrize("copy_limit,expected_nonblocking", [(32, True), (31, False)])
-def test_packed_d2h_copy_mode_respects_individual_size(
-    monkeypatch, copy_limit, expected_nonblocking
+@pytest.mark.parametrize("retry_chunk_bytes", [32, 31])
+def test_successful_packed_d2h_is_async_regardless_of_retry_chunk_size(
+    monkeypatch, retry_chunk_bytes
 ):
-    import llmcompressor.streaming.activations.transfer as transfers
+    from llmcompressor.streaming.activations import _copy as copies
+    from llmcompressor.streaming.activations import transfer as transfers
 
-    monkeypatch.setattr(transfers, "_MAX_ASYNC_D2H_BYTES", copy_limit, raising=False)
-    copy_flags = []
-    original_copy = torch.Tensor.copy_
+    monkeypatch.setattr(copies, "_D2H_RETRY_CHUNK_BYTES", retry_chunk_bytes)
+    submissions = []
+    original_copy = transfers.copy_async_d2h
 
-    def record_copy(target, source, non_blocking=False):
-        if target.device.type == "cpu" and source.is_cuda:
-            copy_flags.append(non_blocking)
-        return original_copy(target, source, non_blocking=non_blocking)
+    def record_copy(target, source):
+        submissions.append(source.nbytes)
+        return original_copy(target, source)
 
-    monkeypatch.setattr(torch.Tensor, "copy_", record_copy)
+    monkeypatch.setattr(transfers, "copy_async_d2h", record_copy)
     source = torch.arange(8, device="cuda:0", dtype=torch.float32)
     stream = torch.cuda.current_stream(source.device)
     transfer = transfer_tree_to_cpu([source, source], stream=stream)
@@ -211,7 +210,7 @@ def test_packed_d2h_copy_mode_respects_individual_size(
         result = transfer.wait()
         assert result[0] is result[1]
         torch.testing.assert_close(result[0], torch.arange(8, dtype=torch.float32))
-        assert copy_flags == [expected_nonblocking]
+        assert submissions == [32]
         assert transfer.tensor_count == 1
     finally:
         transfer.close()

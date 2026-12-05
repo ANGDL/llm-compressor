@@ -90,12 +90,24 @@ require.
 Packed D2H byte buffers stay within signed 32-bit indexing. Larger retained
 batches use separate pinned tensors in their native dtypes, preserving aliases,
 the total host reservation, and the selected stream without creating an oversized
-artificial byte tensor. These oversized native-dtype copies are blocking: the
-CUDA-compatible XPU runtime can reject subsequent transfers after nonblocking
-large D2H copies despite successful event and device synchronization. Packed
-batches use asynchronous copies only for individual tensors at or below a
-conservative 256 MiB copy limit. Larger tensors block even in a one-output tail
-batch; the packed-buffer indexing limit is a separate constraint.
+artificial byte tensor. Both layouts first attempt a full-size asynchronous D2H
+copy on the selected stream. For the CUDA-compatible XPU backend, contiguous,
+same-dtype copies to pinned storage use the active Kunlun runtime directly and
+check its submission return code. Strided, autograd-tracked, and lazy
+conjugate/negative views
+retain PyTorch dispatch with runtime error-state checking: some vendor builds
+return from `copy_` without raising a rejected-copy error.
+If a copy larger than 256 MiB is rejected with CUDA status 1 or 999, it is retried
+in asynchronous chunks of at most 256 MiB on the same stream, preserving tensor
+dtypes, strided values, aliases, reservations, and staging lifetimes. The transfer
+retains source and pinned buffers until its event completes, including direct
+runtime submissions that bypass PyTorch's host-allocator event recording.
+This is a conservative retry size, not a hardware limit or a runtime root-cause fix.
+Successful copies are not split; NVIDIA and other backends retain their normal
+full-size asynchronous copy path. Pending errors, other error codes, failed
+chunks, and completion-event errors propagate rather than being suppressed.
+Copies without a selected stream remain blocking. The packed-buffer indexing
+limit is a separate constraint.
 Owners still execute independently, and checkpoint writing remains asynchronous.
 Integer checkpoint compression runs on each resident module's original device
 using the existing compressor; it does not stage quantization on CPU and copy
