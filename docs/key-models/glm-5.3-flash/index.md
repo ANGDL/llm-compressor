@@ -16,6 +16,9 @@ the native mask builder rather than treating those counts as Boolean padding.
 Older padding-mask implementations retain their existing path.
 Calibration forwards tokenizer truncation and padding options through
 `processor_kwargs`, preserving the requested sequence-length limit.
+The `torch` KDA backend resolves the original reference callable even when Hub
+kernels wrap it as a module; it does not silently dispatch to an external Triton
+implementation. Unknown wrappers fail explicitly rather than changing backend.
 
 ## Pre-quantized Checkpoints
 

@@ -1,5 +1,7 @@
 import copy
+import inspect
 import types
+from functools import wraps
 from unittest.mock import Mock
 
 import pytest
@@ -35,6 +37,54 @@ class _Model(torch.nn.Module):
         super().__init__()
         self.config = config
         self.experts = experts
+
+
+def test_native_kda_reference_unwraps_plain_decorators():
+    def reference(value):
+        return value + 1
+
+    @wraps(reference)
+    def external(value):
+        raise AssertionError("External backend must not execute")
+
+    assert glm5_next._native_kda_reference(external) is reference
+
+
+def test_native_kda_reference_bypasses_hub_module_dispatch():
+    def reference(value):
+        return value + 1
+
+    @wraps(reference)
+    def external(value):
+        raise AssertionError("External backend must not execute")
+
+    def create_module(func):
+        class Kernel(torch.nn.Module):
+            def forward(self, value):
+                return func(value)
+
+        return Kernel()
+
+    kernel = create_module(external)
+    kernel.forward = Mock(side_effect=AssertionError("Hub override must not execute"))
+    resolved = glm5_next._native_kda_reference(kernel)
+    assert resolved is reference
+    assert resolved(3) == 4
+    kernel.forward.assert_not_called()
+
+
+def test_native_kda_reference_rejects_unknown_modules():
+    with pytest.raises(RuntimeError, match="Cannot resolve the native GLM KDA"):
+        glm5_next._native_kda_reference(torch.nn.Linear(2, 2))
+
+
+def test_glm_torch_kda_binding_does_not_retain_hub_dispatch():
+    if glm5_next._BOUND_KDA_BACKEND != "torch":
+        pytest.skip("Requires the explicit native Torch backend")
+    for name in ("chunk_kimi_delta_attention", "recurrent_kimi_delta_attention"):
+        reference = inspect.unwrap(getattr(modeling_glm5_next, name))
+        assert inspect.isfunction(reference)
+        assert not isinstance(reference, torch.nn.Module)
 
 
 def test_linearize_glm5_meta_experts():

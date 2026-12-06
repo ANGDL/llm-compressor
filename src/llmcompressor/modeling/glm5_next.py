@@ -9,6 +9,7 @@ block is a regular DSA+MoE decoder without the main-stack mHC connections.
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import os
 import re
@@ -62,6 +63,19 @@ def _kda_backend_choice() -> str:
     return select_kda_backend(default_uses_triton=True)
 
 
+def _native_kda_reference(function):
+    """Resolve the Torch reference without invoking a Hub kernel module."""
+    reference = inspect.unwrap(function)
+    if isinstance(reference, nn.Module):
+        wrapped = inspect.getclosurevars(type(reference).forward).nonlocals.get("func")
+        if wrapped is None or not callable(wrapped):
+            raise RuntimeError("Cannot resolve the native GLM KDA implementation")
+        reference = inspect.unwrap(wrapped)
+    if not inspect.isfunction(reference):
+        raise RuntimeError("Native GLM KDA must resolve to a Python reference function")
+    return reference
+
+
 _BOUND_KDA_BACKEND = _kda_backend_choice()
 
 if _BOUND_KDA_BACKEND == "fla_reference":
@@ -79,12 +93,10 @@ try:
     elif _BOUND_KDA_BACKEND == "torch":
         # The decorated functions retain the readable Transformers reference
         # under ``__wrapped__``.  Use it only when explicitly requested.
-        import inspect
-
         _glm5_modeling.chunk_kimi_delta_attention = windowed_native_kda_adapter(
-            inspect.unwrap(_glm5_modeling.chunk_kimi_delta_attention)
+            _native_kda_reference(_glm5_modeling.chunk_kimi_delta_attention)
         )
-        _glm5_modeling.recurrent_kimi_delta_attention = inspect.unwrap(
+        _glm5_modeling.recurrent_kimi_delta_attention = _native_kda_reference(
             _glm5_modeling.recurrent_kimi_delta_attention
         )
 
