@@ -14,6 +14,7 @@ import os
 import re
 import types
 from collections.abc import Mapping
+from dataclasses import fields
 from math import ceil
 from threading import get_ident
 
@@ -88,19 +89,37 @@ try:
         )
 
     from transformers.cache_utils import StaticCache
+    from transformers.modeling_outputs import MoeCausalLMOutputWithPast
     from transformers.models.glm5_next.modeling_glm5_next import (
         Glm5NextTextAttention,
         Glm5NextTextHyperConnection,
         Glm5NextTextMoE,
         Glm5NextTextRMSNorm,
     )
+
+    _GLM5_OUTPUT_TYPE = getattr(
+        _glm5_modeling,
+        "MultimodalMoeCausalLMOutputWithPast",
+        MoeCausalLMOutputWithPast,
+    )
+    _GLM5_OUTPUT_FIELDS = tuple(
+        field.name
+        for field in fields(_GLM5_OUTPUT_TYPE)
+        if field.name not in {"loss", "aux_loss", "logits"}
+    )
+    _COMPRESSION_MASK_FACTORY = getattr(_glm5_modeling, "create_compression_mask", None)
 except ImportError:  # pragma: no cover - depends on the installed Transformers
     Glm5NextTextAttention = None
     Glm5NextTextHyperConnection = None
     Glm5NextTextMoE = None
     Glm5NextTextRMSNorm = None
     StaticCache = None
+    _GLM5_OUTPUT_TYPE = None
+    _GLM5_OUTPUT_FIELDS = ()
+    _COMPRESSION_MASK_FACTORY = None
 
+
+_GLM5_CACHE_ARGUMENT = "cache" if "cache" in _GLM5_OUTPUT_FIELDS else "past_key_values"
 
 DSA_WINDOW_TOKENS_ENV = "LLMCOMPRESSOR_DSA_WINDOW_TOKENS"
 HC_WINDOW_TOKENS_ENV = "LLMCOMPRESSOR_HC_WINDOW_TOKENS"
@@ -237,7 +256,7 @@ def _extended_text_config(config, layer_idx: int):
     )
     extended = copy.copy(text_config)
     for field, value in (
-        ("layer_types", "deepseek_sparse_attention"),
+        ("layer_types", "indexed_attention"),
         ("mlp_layer_types", "sparse"),
         ("indexer_types", "full"),
     ):
@@ -346,14 +365,28 @@ class Glm5NextMTPLayer(nn.Module):
         )
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
+        if _COMPRESSION_MASK_FACTORY is not None:
+            attention_mask = _COMPRESSION_MASK_FACTORY(
+                config=self.self_attn.config,
+                inputs_embeds=hidden_states,
+                attention_mask=attention_mask,
+                cache=None,
+                layer_idx=self.self_attn.layer_idx,
+            )
+        elif attention_mask is None:
+            attention_mask = torch.ones(
+                hidden_states.shape[:2], dtype=torch.bool, device=hidden_states.device
+            )
+        else:
+            attention_mask = attention_mask.bool()
         attn_out = self.self_attn(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=None,
             use_cache=False,
             position_embeddings=None,
             prev_topk_indices=None,
+            **{_GLM5_CACHE_ARGUMENT: None},
         )
         hidden_states = residual + (
             attn_out[0] if isinstance(attn_out, tuple) else attn_out
@@ -701,14 +734,30 @@ def _slice_dsa_attention_mask(
     return attention_mask[:, start:end]
 
 
+def _dsa_window_attention_mask(attention, hidden_states, attention_mask, cache):
+    if _COMPRESSION_MASK_FACTORY is None:
+        return attention_mask
+    padding_mask = None if attention_mask is None else attention_mask.diff(dim=-1)
+    return _COMPRESSION_MASK_FACTORY(
+        config=attention.config,
+        inputs_embeds=hidden_states,
+        attention_mask=padding_mask,
+        cache=cache,
+        layer_idx=attention.layer_idx,
+    )
+
+
 def _windowed_dsa_forward(
     self,
     hidden_states: torch.Tensor,
     attention_mask: torch.Tensor | None,
     past_key_values=None,
     prev_topk_indices: torch.Tensor | None = None,
+    *,
+    cache=None,
     **kwargs,
 ):
+    past_key_values = cache if cache is not None else past_key_values
     original_forward = self._streaming_dsa_forward
     sequence_length = hidden_states.shape[1]
     if (
@@ -720,8 +769,8 @@ def _windowed_dsa_forward(
         return original_forward(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
-            past_key_values=past_key_values,
             prev_topk_indices=prev_topk_indices,
+            **{_GLM5_CACHE_ARGUMENT: past_key_values},
             **kwargs,
         )
 
@@ -739,8 +788,8 @@ def _windowed_dsa_forward(
         return original_forward(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
-            past_key_values=None,
             prev_topk_indices=prev_topk_indices,
+            **{_GLM5_CACHE_ARGUMENT: None},
             **kwargs,
         )
 
@@ -774,17 +823,23 @@ def _windowed_dsa_forward(
                 )
             for start in range(0, sequence_length, window_tokens):
                 end = min(sequence_length, start + window_tokens)
+                chunk_hidden = hidden_states[:, start:end]
+                chunk_mask = (
+                    _slice_dsa_attention_mask(attention_mask, start, end)
+                    if _COMPRESSION_MASK_FACTORY is None
+                    else _dsa_window_attention_mask(
+                        self, chunk_hidden, attention_mask, cache
+                    )
+                )
                 chunk_output, chunk_weights, chunk_topk = original_forward(
-                    hidden_states=hidden_states[:, start:end],
-                    attention_mask=_slice_dsa_attention_mask(
-                        attention_mask, start, end
-                    ),
-                    past_key_values=cache,
+                    hidden_states=chunk_hidden,
+                    attention_mask=chunk_mask,
                     prev_topk_indices=(
                         None
                         if prev_topk_indices is None
                         else prev_topk_indices[:, start:end]
                     ),
+                    **{_GLM5_CACHE_ARGUMENT: cache},
                     **kwargs,
                 )
                 output[:, start:end].copy_(chunk_output)
@@ -996,6 +1051,7 @@ def attach_mtp_layer(model, model_path: str | None = None) -> None:
         logits_to_keep=0,
         cache_position=None,
         mm_encoder_outputs=None,
+        cache=None,
         **kwargs,
     ):
         target_inputs, handle = _capture_text_inputs(self.model.language_model)
@@ -1004,7 +1060,6 @@ def attach_mtp_layer(model, model_path: str | None = None) -> None:
                 input_ids=input_ids,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
-                past_key_values=past_key_values,
                 inputs_embeds=inputs_embeds,
                 use_cache=use_cache,
                 pixel_values=pixel_values,
@@ -1015,6 +1070,11 @@ def attach_mtp_layer(model, model_path: str | None = None) -> None:
                 mm_token_type_ids=mm_token_type_ids,
                 cache_position=cache_position,
                 mm_encoder_outputs=mm_encoder_outputs,
+                **{
+                    _GLM5_CACHE_ARGUMENT: cache
+                    if cache is not None
+                    else past_key_values
+                },
                 **kwargs,
             )
         finally:
@@ -1074,25 +1134,14 @@ def attach_mtp_layer(model, model_path: str | None = None) -> None:
             position_ids=mtp_position_ids,
         )
 
-        return MoeCausalLMOutputWithPast(
+        return _GLM5_OUTPUT_TYPE(
             loss=loss,
             aux_loss=None,
             logits=logits,
-            past_key_values=outputs.past_key_values,
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
-            router_logits=outputs.router_logits,
+            **{name: getattr(outputs, name, None) for name in _GLM5_OUTPUT_FIELDS},
         )
 
     model.forward = types.MethodType(forward, model)
-
-
-try:
-    from transformers.models.glm5_next.modeling_glm5_next import (
-        MoeCausalLMOutputWithPast,
-    )
-except ImportError:  # pragma: no cover - imported only by the attach path
-    MoeCausalLMOutputWithPast = None
 
 
 __all__ = [

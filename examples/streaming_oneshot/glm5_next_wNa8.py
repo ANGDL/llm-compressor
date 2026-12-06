@@ -98,9 +98,11 @@ def preprocess_calibration(
                 messages,
                 tokenize=True,
                 return_dict=True,
-                padding=False,
-                max_length=max_sequence_length,
-                truncation=True,
+                processor_kwargs={
+                    "padding": False,
+                    "max_length": max_sequence_length,
+                    "truncation": True,
+                },
             )
         )
     text = processor.tokenizer.apply_chat_template(

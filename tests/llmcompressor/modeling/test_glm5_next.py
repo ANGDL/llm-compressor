@@ -6,6 +6,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 from torch.utils.data import DataLoader
+from transformers.models.glm5_next import modeling_glm5_next
 from transformers.models.glm5_next.configuration_glm5_next import (
     Glm5NextConfig,
     Glm5NextTextConfig,
@@ -209,6 +210,27 @@ def _tiny_dsa_config():
     )
 
 
+def _native_dsa_mask(attention, hidden_states, padding_mask):
+    factory = getattr(modeling_glm5_next, "create_compression_mask", None)
+    if factory is None:
+        return (
+            torch.ones(
+                hidden_states.shape[:2],
+                dtype=torch.bool,
+                device=hidden_states.device,
+            )
+            if padding_mask is None
+            else padding_mask.bool()
+        )
+    return factory(
+        config=attention.config,
+        inputs_embeds=hidden_states,
+        attention_mask=padding_mask,
+        cache=None,
+        layer_idx=attention.layer_idx,
+    )
+
+
 @torch.no_grad()
 def test_windowed_dsa_matches_full_attention(monkeypatch):
     torch.manual_seed(11)
@@ -229,7 +251,9 @@ def test_windowed_dsa_matches_full_attention(monkeypatch):
     )
     monkeypatch.setenv(glm5_next.DSA_WINDOW_TOKENS_ENV, "4")
     hidden_states = torch.randn(1, 12, config.hidden_size)
-    attention_mask = torch.ones(1, 12, dtype=torch.bool)
+    attention_mask = _native_dsa_mask(
+        expected_attention, hidden_states, torch.ones(1, 12, dtype=torch.bool)
+    )
 
     expected, _, expected_topk = expected_attention(hidden_states, attention_mask)
     actual, actual_weights, actual_topk = actual_attention(
@@ -263,7 +287,9 @@ def test_windowed_dsa_preserves_shared_topk(monkeypatch):
     )
     monkeypatch.setenv(glm5_next.DSA_WINDOW_TOKENS_ENV, "4")
     hidden_states = torch.randn(1, 12, config.hidden_size)
-    attention_mask = torch.ones(1, 12, dtype=torch.bool)
+    attention_mask = _native_dsa_mask(
+        full_attention, hidden_states, torch.ones(1, 12, dtype=torch.bool)
+    )
     _, _, topk_indices = full_attention(hidden_states, attention_mask)
 
     expected, _, _ = expected_attention(
@@ -281,6 +307,39 @@ def test_windowed_dsa_preserves_shared_topk(monkeypatch):
     assert actual_weights is None
     assert actual_topk is None
     assert calls == [4, 4, 4]
+
+
+@pytest.mark.skipif(
+    glm5_next._COMPRESSION_MASK_FACTORY is None,
+    reason="Requires native cumulative compression-mask support",
+)
+@pytest.mark.parametrize("window_tokens", [3, 5])
+@pytest.mark.parametrize("padded", [False, True])
+@torch.no_grad()
+def test_modern_dsa_windows_preserve_compression_boundaries(
+    monkeypatch, window_tokens, padded
+):
+    torch.manual_seed(17)
+    config = _tiny_dsa_config()
+    config._attn_implementation = "sdpa"
+    expected_attention = Glm5NextTextAttention(config, layer_idx=0).eval()
+    actual_attention = copy.deepcopy(expected_attention)
+    actual_attention._streaming_dsa_forward = actual_attention.forward
+    actual_attention.forward = types.MethodType(
+        glm5_next._windowed_dsa_forward, actual_attention
+    )
+    hidden_states = torch.randn(1, 12, config.hidden_size)
+    padding_mask = torch.ones(1, 12, dtype=torch.bool)
+    if padded:
+        padding_mask[:, :2] = False
+    attention_mask = _native_dsa_mask(expected_attention, hidden_states, padding_mask)
+    monkeypatch.setenv(glm5_next.DSA_WINDOW_TOKENS_ENV, str(window_tokens))
+    expected, _, expected_topk = expected_attention(
+        hidden_states, attention_mask, cache=None
+    )
+    actual, _, actual_topk = actual_attention(hidden_states, attention_mask, cache=None)
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(actual_topk, expected_topk)
 
 
 def test_prepare_streaming_moe_marks_bounded_dsa_runtime(monkeypatch):
@@ -482,8 +541,10 @@ def test_glm5_mtp_uses_shifted_fused_embeddings(glm5_mtp_config, glm5_image_batc
     layer = model.model.language_model.layers[1]
     record = Mock(return_value=None)
     target = Mock(return_value=None)
+    base = Mock(return_value=None)
     with (
         model.model.language_model.register_forward_hook(target, with_kwargs=True),
+        model.model.register_forward_hook(base, with_kwargs=True),
         layer.register_forward_pre_hook(record, with_kwargs=True),
     ):
         target_output = model(**glm5_image_batch, use_cache=False)
@@ -501,6 +562,35 @@ def test_glm5_mtp_uses_shifted_fused_embeddings(glm5_mtp_config, glm5_image_batc
     )
     torch.testing.assert_close(mtp_kwargs["position_ids"], torch.tensor([[0, 1, 2]]))
     torch.testing.assert_close(target_output.logits, model.lm_head(target_hidden))
+    assert type(target_output) is glm5_next._GLM5_OUTPUT_TYPE
+    for name in glm5_next._GLM5_OUTPUT_FIELDS:
+        expected = getattr(base.call_args.args[3], name, None)
+        actual = getattr(target_output, name)
+        if isinstance(expected, torch.Tensor):
+            torch.testing.assert_close(actual, expected)
+        else:
+            assert actual is expected
+
+
+@pytest.mark.parametrize("mask_dtype", [torch.bool, torch.long, None])
+@torch.no_grad()
+def test_glm5_mtp_builds_native_padding_mask(glm5_mtp_config, mask_dtype):
+    model = _create_glm5_with_mtp(glm5_mtp_config).eval()
+    mtp = model.model.language_model.layers[1]
+    record = Mock(return_value=None)
+    padding_mask = (
+        None if mask_dtype is None else torch.tensor([[0, 1, 1, 1]], dtype=mask_dtype)
+    )
+    with mtp.self_attn.register_forward_pre_hook(record, with_kwargs=True):
+        mtp(
+            previous_hidden_states=torch.randn(1, 4, 16),
+            input_embeds=torch.randn(1, 4, 16),
+            attention_mask=padding_mask,
+        )
+    kwargs = record.call_args.args[2]
+    expected = _native_dsa_mask(mtp.self_attn, kwargs["hidden_states"], padding_mask)
+    torch.testing.assert_close(kwargs["attention_mask"], expected)
+    assert mtp.self_attn.config.layer_types[1] == "indexed_attention"
 
 
 def test_streaming_glm5_traces_multimodal_mtp_from_meta(

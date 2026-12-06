@@ -1,6 +1,8 @@
 import ast
 import re
 from pathlib import Path
+from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -16,6 +18,7 @@ STREAMING_SCRIPT_PATH = (
 
 # Keep in sync with the example's own constants via the AST loader below.
 WANTED_NAMES = {
+    "preprocess_calibration",
     "_config_value",
     "_native_kda_runtime_bytes",
     "_resolve_kda_backend",
@@ -80,6 +83,7 @@ def _load_script_namespace(script_path: Path = SCRIPT_PATH) -> dict:
             body.append(node)
 
     namespace = {
+        "Any": Any,
         "re": re,
         "torch": torch,
         "match_name": match_name,
@@ -90,6 +94,33 @@ def _load_script_namespace(script_path: Path = SCRIPT_PATH) -> dict:
         namespace,
     )
     return namespace
+
+
+@pytest.mark.unit
+def test_streaming_calibration_routes_tokenizer_options_to_processor():
+    namespace = _load_script_namespace(STREAMING_SCRIPT_PATH)
+    messages = [{"role": "user", "content": "image and text"}]
+    namespace["build_calibration_messages"] = Mock(return_value=messages)
+    processor = Mock()
+    processor.apply_chat_template.return_value = {"input_ids": [1, 2, 3]}
+    result = namespace["preprocess_calibration"](
+        {"image": "image"},
+        0,
+        processor=processor,
+        text_examples=[],
+        max_sequence_length=8192,
+    )
+    assert result == {"input_ids": [1, 2, 3]}
+    processor.apply_chat_template.assert_called_once_with(
+        messages,
+        tokenize=True,
+        return_dict=True,
+        processor_kwargs={
+            "padding": False,
+            "max_length": 8192,
+            "truncation": True,
+        },
+    )
 
 
 @pytest.mark.unit
