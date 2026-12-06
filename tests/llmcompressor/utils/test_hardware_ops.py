@@ -11,6 +11,7 @@ from llmcompressor.utils import hardware_ops
 def reset_providers(monkeypatch):
     monkeypatch.setattr(hardware_ops, "_PROVIDERS", None)
     monkeypatch.setattr(hardware_ops, "_LOGGED_PROVIDERS", set())
+    monkeypatch.setattr(hardware_ops, "_LOGGED_FALLBACKS", set())
     monkeypatch.delenv("LLMCOMPRESSOR_OPS_BACKEND", raising=False)
     monkeypatch.setattr(hardware_ops, "entry_points", lambda **kwargs: ())
 
@@ -240,3 +241,55 @@ def test_provider_defaults_do_not_change_internal_fallback(monkeypatch, mode):
 
     assert dispatch(3) == 6
     assert calls == ([(3, 2, 0.0)] if mode == "auto" else [])
+
+
+def test_rejected_gpu_provider_warns_once_without_reading_tensor_values(monkeypatch):
+    install(monkeypatch, descriptor(supports=lambda *args, **kwargs: False))
+    value = SimpleNamespace(
+        device=SimpleNamespace(type="cuda"),
+        dtype="bfloat16",
+        shape=(1, 16, 128),
+    )
+    messages = []
+    sink = hardware_ops.logger.add(messages.append, level="WARNING", format="{message}")
+    try:
+        dispatch = entrypoint()
+        assert dispatch(value) == "internal"
+        assert dispatch(value) == "internal"
+    finally:
+        hardware_ops.logger.remove(sink)
+    warnings = [
+        message
+        for message in messages
+        if "precompiled providers rejected" in str(message)
+    ]
+    assert len(warnings) == 1
+    assert "kunlunxin/cluster" in str(warnings[0])
+
+
+def test_new_imatrix_parameters_reach_native_provider_unchanged(monkeypatch):
+    calls = []
+
+    def supports(**kwargs):
+        assert kwargs["norm"] == 2.8
+        assert kwargs["grid"] == 100
+        assert kwargs["magnitude_normalization"] is True
+        assert kwargs["triton_error_buffer"] == 0.0
+        return True
+
+    def invoke(**kwargs):
+        calls.append(kwargs)
+        return "native_v3"
+
+    def internal(observed, norm, grid, magnitude_normalization):
+        raise AssertionError("Supported new iMatrix parameters must use native")
+
+    install(
+        monkeypatch,
+        descriptor(name="imatrix_search", supports=supports, invoke=invoke),
+    )
+    dispatch = hardware_ops.optional_hardware_backend(
+        "imatrix_search", provider_defaults={"triton_error_buffer": 0.0}
+    )(internal)
+    assert dispatch(object(), 2.8, 100, True) == "native_v3"
+    assert len(calls) == 1

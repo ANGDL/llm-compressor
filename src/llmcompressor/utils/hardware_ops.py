@@ -18,6 +18,7 @@ _PROTOCOL_VERSION = 1
 _PROVIDERS: tuple | None = None
 _PROVIDER_LOCK = threading.RLock()
 _LOGGED_PROVIDERS: set[tuple[str, str, str]] = set()
+_LOGGED_FALLBACKS: set[tuple[str, str, str]] = set()
 
 
 def _operators() -> tuple:
@@ -94,6 +95,46 @@ def _log_selected_provider(candidate) -> None:
     )
 
 
+def _log_native_fallback(name, candidates, args, kwargs) -> None:
+    tensor = next(
+        (
+            value
+            for value in (*args, *kwargs.values())
+            if getattr(getattr(value, "device", None), "type", None) == "cuda"
+        ),
+        None,
+    )
+    if tensor is None or not candidates:
+        return
+    providers = ", ".join(
+        f"{candidate.backend}/{candidate.implementation}" for candidate in candidates
+    )
+    parameters = ", ".join(
+        f"{key}={kwargs[key]!r}"
+        for key in (
+            "norm",
+            "grid",
+            "maxshrink",
+            "magnitude_normalization",
+            "expand",
+            "chunk_size",
+        )
+        if key in kwargs
+        and isinstance(kwargs[key], (str, int, float, bool, type(None)))
+    )
+    key = (name, providers, parameters)
+    with _PROVIDER_LOCK:
+        if key in _LOGGED_FALLBACKS:
+            return
+        _LOGGED_FALLBACKS.add(key)
+    logger.warning(
+        f"Installed precompiled providers rejected {name!r}; "
+        f"using the internal fallback. Providers={providers}; "
+        f"dtype={getattr(tensor, 'dtype', None)}; "
+        f"shape={tuple(getattr(tensor, 'shape', ()))}; {parameters}"
+    )
+
+
 def optional_hardware_backend(
     name: str,
     contract_version: int = 1,
@@ -127,6 +168,7 @@ def optional_hardware_backend(
                 bound.apply_defaults()
                 provider_args = ()
                 provider_kwargs = {**defaults, **bound.arguments}
+            candidates = []
             for candidate in _operators():
                 if (
                     candidate.name != name
@@ -135,6 +177,7 @@ def optional_hardware_backend(
                     continue
                 if mode != "auto" and candidate.backend != mode:
                     continue
+                candidates.append(candidate)
                 if candidate.supports(*provider_args, **provider_kwargs):
                     _log_selected_provider(candidate)
                     return candidate.invoke(*provider_args, **provider_kwargs)
@@ -143,6 +186,7 @@ def optional_hardware_backend(
                     f"No supported hardware implementation for {name!r} "
                     f"with backend {mode!r}"
                 )
+            _log_native_fallback(name, candidates, provider_args, provider_kwargs)
             return fallback(*args, **kwargs)
 
         return dispatch

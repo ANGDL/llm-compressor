@@ -52,6 +52,18 @@ that field; Torch and native fallback calls use the new signature. This does
 not restore the removed Triton patience algorithm, disable provider selection,
 or change the configured runtime.
 
+Provider availability is not proof of native execution. A supported invocation
+logs the selected operator and implementation. When installed providers reject
+a CUDA invocation in `auto` mode, the dispatch bridge warns once for that
+operator and parameter combination before retaining the internal fallback.
+This reports scalar search options without reading tensor contents.
+
+Current iMatrix defaults (`grid=100`, `norm=2.8`, and magnitude normalization)
+require a provider supporting that mathematical objective. The older P800
+integer-norm, 32-candidate kernel cannot be enabled by casting the norm or
+silently reducing the grid. Use an updated native provider and verify its
+selection log; unsupported inputs must continue to use the reference path.
+
 ## Design goals
 
 The pretrained streaming path must satisfy these invariants:
