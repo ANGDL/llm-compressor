@@ -616,7 +616,7 @@ def reference_quantization(
                     routed.forward(model, **value)["result"].clone()
                 )
         statistics = calibration_statistics(model, modifier)
-        LifecycleCallbacks.sequential_epoch_end(list(modules))
+        LifecycleCallbacks.sequential_epoch_end(dict(model.named_modules()))
         modifier.end_layerwise_calibration(list(modules))
         with (
             torch.no_grad(),

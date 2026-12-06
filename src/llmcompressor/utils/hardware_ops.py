@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import threading
 import warnings
+from collections.abc import Mapping
 from functools import wraps
 from importlib.metadata import entry_points
 from typing import Callable
@@ -92,11 +94,23 @@ def _log_selected_provider(candidate) -> None:
     )
 
 
-def optional_hardware_backend(name: str, contract_version: int = 1) -> Callable:
-    """Try prebuilt providers before the unchanged internal backend entrypoint."""
+def optional_hardware_backend(
+    name: str,
+    contract_version: int = 1,
+    *,
+    provider_defaults: Mapping[str, object] | None = None,
+) -> Callable:
+    """Try prebuilt providers before the unchanged internal backend entrypoint.
+
+    ``provider_defaults`` preserves a versioned provider payload when the
+    internal callable removes an unused field. Defaults are sent only to
+    providers; native and Torch fallback calls retain their original arguments.
+    """
 
     def decorate(fallback: Callable) -> Callable:
         eager = getattr(fallback, "__wrapped__", fallback)
+        signature = inspect.signature(eager) if provider_defaults is not None else None
+        defaults = dict(provider_defaults or {})
 
         @wraps(fallback)
         def dispatch(*args, **kwargs):
@@ -107,6 +121,12 @@ def optional_hardware_backend(name: str, contract_version: int = 1) -> Callable:
                 return eager(*args, **kwargs)
             if mode == "native":
                 return fallback(*args, **kwargs)
+            provider_args, provider_kwargs = args, kwargs
+            if signature is not None:
+                bound = signature.bind(*args, **kwargs)
+                bound.apply_defaults()
+                provider_args = ()
+                provider_kwargs = {**defaults, **bound.arguments}
             for candidate in _operators():
                 if (
                     candidate.name != name
@@ -115,9 +135,9 @@ def optional_hardware_backend(name: str, contract_version: int = 1) -> Callable:
                     continue
                 if mode != "auto" and candidate.backend != mode:
                     continue
-                if candidate.supports(*args, **kwargs):
+                if candidate.supports(*provider_args, **provider_kwargs):
                     _log_selected_provider(candidate)
-                    return candidate.invoke(*args, **kwargs)
+                    return candidate.invoke(*provider_args, **provider_kwargs)
             if mode != "auto":
                 raise RuntimeError(
                     f"No supported hardware implementation for {name!r} "

@@ -3,6 +3,11 @@
 from collections.abc import Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from threading import RLock
+from weakref import WeakKeyDictionary
+
+_MODULE_INDICES = WeakKeyDictionary()
+_MODULE_INDEX_LOCK = RLock()
 
 _BATCH_LENGTHS: ContextVar[tuple[int, ...] | None] = ContextVar(
     "calibration_batch_lengths", default=None
@@ -10,6 +15,20 @@ _BATCH_LENGTHS: ContextVar[tuple[int, ...] | None] = ContextVar(
 _SAMPLE_COUNT: ContextVar[int | None] = ContextVar(
     "calibration_sample_count", default=None
 )
+
+
+def named_calibration_modules(model, modules):
+    """Map a residency window to upstream lifecycle names without rescanning."""
+    from llmcompressor.modifiers.quantization.quantization.scoped import (
+        CalibrationModuleIndex,
+    )
+
+    with _MODULE_INDEX_LOCK:
+        index = _MODULE_INDICES.get(model)
+        if index is None:
+            index = CalibrationModuleIndex(model)
+            _MODULE_INDICES[model] = index
+        return dict(index.scoped_model(model, modules).named_modules())
 
 
 def calibration_sample_count(input_ndim: int) -> int | None:

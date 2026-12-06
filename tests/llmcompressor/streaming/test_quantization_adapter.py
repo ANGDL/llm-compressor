@@ -100,14 +100,16 @@ def test_mixed_recipe_uses_the_sequential_callback(monkeypatch, transform_type):
         "sequential_epoch_end",
         lambda modules: observed.append(modules),
     )
-    mode = _modifier_update(
-        modules,
-        [quantizer],
-        owner_groups=[OwnerModuleGroup(torch.device("cpu"), modules)],
-        modifiers=[transform_type(), quantizer],
-    )
+    with create_session() as session:
+        session.state.model = nn.Sequential(*modules)
+        mode = _modifier_update(
+            modules,
+            [quantizer],
+            owner_groups=[OwnerModuleGroup(torch.device("cpu"), modules)],
+            modifiers=[transform_type(), quantizer],
+        )
     assert mode == "serial-contract"
-    assert observed == [list(modules)]
+    assert observed == [{"0": modules[0]}]
 
 
 def _run_update(model, inputs, modifier, *, parallel):

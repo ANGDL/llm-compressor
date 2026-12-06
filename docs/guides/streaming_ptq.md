@@ -17,6 +17,41 @@ generation, use the separate
 [streaming reference inference entry point](streaming_inference.md).
 It reuses native Transformers inference and Accelerate weight offload.
 
+## Transformers compatibility
+
+Models used for compression must not be loaded with Hugging Face Hub kernels.
+Transformers 5.25 enables those kernels by default in `from_pretrained`, which
+can reject meta-device loads and replace forwards or weight layouts before
+compression hooks are installed. Use `load_context` for checkpoint loading;
+it defaults to `use_kernels=False`. An explicit caller override is respected,
+but enabling kernels is not a supported compression configuration.
+
+Streaming prepares its meta model and disables HF kernels before tracing and
+residency wrappers. This preparation is a one-time operation, not a context
+manager around each calibration batch. Resetting a previously kernelized model
+cannot guarantee reversal of load-time weight swizzling; reload it with kernels
+disabled instead.
+
+Sequential lifecycle callbacks receive modules keyed by qualified model names.
+Streaming converts its resident module windows at that boundary using a weak
+topology index, without rescanning the complete model on each update. Its
+persistent quantization configuration and owner-local hook registries remain
+separate from upstream's calibration-aware observer resolution.
+
+The release dependency range is Transformers 5.24–5.25. Model-specific adapters
+for newer APIs do not imply general support for every model on that version.
+In particular, disabling Hub kernels does not disable an installed package
+fallback such as FLA inside a decorated KDA function. Selecting the explicit
+GLM `torch` backend still requires the original Torch reference adapter.
+
+Optional precompiled operators have versioned call contracts independent of
+internal observer signatures. The `imatrix_search` version-1 provider payload
+retains an unused `triton_error_buffer=0.0` compatibility field even though
+upstream removed it from the internal grid search. Only provider calls receive
+that field; Torch and native fallback calls use the new signature. This does
+not restore the removed Triton patience algorithm, disable provider selection,
+or change the configured runtime.
+
 ## Design goals
 
 The pretrained streaming path must satisfy these invariants:

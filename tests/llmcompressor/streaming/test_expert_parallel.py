@@ -769,7 +769,13 @@ def _run_gptq(
                 )
                 update_adapter.finalize_owner_update()
             else:
-                LifecycleCallbacks.sequential_epoch_end(list(modules))
+                LifecycleCallbacks.sequential_epoch_end(
+                    {
+                        name: module
+                        for name, module in model.named_modules()
+                        if module in modules
+                    }
+                )
             quantizer.end_layerwise_calibration(list(modules))
             assert not quantizer._hessians
             assert not quantizer._num_samples

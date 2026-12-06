@@ -13,6 +13,7 @@ from torch import nn
 from llmcompressor.core import LifecycleCallbacks, create_session
 from llmcompressor.modifiers.gptq import GPTQModifier
 from llmcompressor.modifiers.quantization import QuantizationModifier
+from llmcompressor.streaming.calibration import named_calibration_modules
 
 
 class ExpertGroupModifierAdapter:
@@ -46,7 +47,9 @@ class ExpertGroupModifierAdapter:
                 modifier.start_layerwise_calibration(model, modules)
                 with torch.no_grad():
                     yield
-                LifecycleCallbacks.sequential_epoch_end(modules)
+                LifecycleCallbacks.sequential_epoch_end(
+                    named_calibration_modules(model, modules)
+                )
                 modifier.end_layerwise_calibration(modules)
                 LifecycleCallbacks.calibration_end()
                 session.finalize()

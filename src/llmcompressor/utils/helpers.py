@@ -6,10 +6,10 @@ Common functions for interfacing with python primitives and directories/files.
 import contextlib
 import importlib
 import re
-from typing import Any, Iterable, Mapping, TypeVar
+from typing import Any, Callable, Iterable, Mapping, TypeVar
 
 import torch
-from compressed_tensors.offload import disable_onloading
+from compressed_tensors.offload import disable_onloading, unwrap_offload_forward
 from compressed_tensors.quantization import disable_quantization, enable_quantization
 from compressed_tensors.utils import patch_attr
 from loguru import logger
@@ -117,19 +117,39 @@ def eval_context(module: torch.nn.Module):
         module.train(restore_value)
 
 
-@contextlib.contextmanager
 def disable_hf_kernels(module: torch.nn.Module):
     """
+    Disable hf kernels on a model, in preparation for compression.
+
     In transformers>=4.50.0, some module forward methods may be
     replaced by calls to hf hub kernels. This has the potential
     to bypass hooks added by LLM Compressor
+
+    In transformers>=5.25.0, hub kernels are enabled by default at load time.
+    Any kernels applied to the model are reset here so that tracing and
+    calibration forwards use the torch implementations, which hooks and
+    autowrapping rely on. This reset is best-effort: transformers has no
+    routine to un-apply the swizzling which kernels applied at load time,
+    so a model which was loaded with kernels should be re-loaded under
+    `load_context`, which prevents kernels from being applied at all
+
+    Must be called before the model is wrapped by a pipeline: the offload
+    wrappers capture the forwards they find in place, and swapping
+    kernelized forwards after they are wrapped breaks them
+
+    :param module: model to disable kernels on
     """
     if isinstance(module, PreTrainedModel):
-        with patch_attr(module.config, "disable_custom_kernels", True):
-            yield
-
-    else:
-        yield
+        if getattr(module, "use_kernels", False):
+            logger.warning(
+                f"{type(module).__name__} was loaded with hf hub kernels enabled, "
+                "which are incompatible with quantization. Any kernels are being "
+                "reset, but this cannot undo swizzling which was applied at load "
+                "time. Load the model under `load_context` to load it without "
+                "kernels in the first place"
+            )
+            module.set_use_kernels(False)
+        module.config.disable_custom_kernels = True
 
 
 @contextlib.contextmanager
@@ -140,7 +160,6 @@ def calibration_forward_context(model: torch.nn.Module, eager_attention: bool = 
     - Remove gradient calculations
     - Disable the KV cache
     - Disable train mode and enable eval mode
-    - Disable hf kernels which could bypass hooks
     - Disable lm head (input and weights can still be calibrated, output will be meta)
     - Optionally force eager attention
     """
@@ -148,7 +167,6 @@ def calibration_forward_context(model: torch.nn.Module, eager_attention: bool = 
         stack.enter_context(torch.no_grad())
         stack.enter_context(disable_cache(model))
         stack.enter_context(eval_context(model))
-        stack.enter_context(disable_hf_kernels(model))
         stack.enter_context(disable_lm_head(model))
         if eager_attention:
             stack.enter_context(use_eager_attention(model))
@@ -169,6 +187,34 @@ def use_eager_attention(model: torch.nn.Module):
             yield
     else:
         yield
+
+
+@contextlib.contextmanager
+def _patch_forward(module: torch.nn.Module, forward: Callable):
+    """
+    Patch the forward of a module, including the forward wrapped by offloading.
+    Onloading an offloaded module, as the sequential pipeline does for each subgraph,
+    restores the forward that offloading wrapped, so patching only `module.forward`
+    would be undone. The original forward is restored upon exit
+
+    Exit restores the forward that was set on entry, so patches of the same module
+    must be exited in reverse order of entry (as nested `with` blocks do). A patch
+    still applied on top at exit is discarded
+
+    :param module: module whose forward to patch
+    :param forward: bound method which replaces the module's forward
+    """
+    with unwrap_offload_forward(module):
+        original = vars(module).get("forward")
+        module.forward = forward
+    try:
+        yield
+    finally:
+        with unwrap_offload_forward(module):
+            if original is None:
+                del module.forward
+            else:
+                module.forward = original
 
 
 @contextlib.contextmanager
@@ -224,8 +270,7 @@ def disable_lm_head(model: torch.nn.Module):
 
         with contextlib.ExitStack() as stack:
             lm_head_forward = dummy_forward.__get__(lm_head)
-            stack.enter_context(patch_attr(lm_head, "forward", lm_head_forward))
-            lm_head.apply(disable_quantization)
+            stack.enter_context(_patch_forward(lm_head, lm_head_forward))
 
             if hasattr(model, "_hf_hook"):
                 stack.enter_context(patch_attr(model._hf_hook, "io_same_device", False))

@@ -19,6 +19,10 @@ Calibration forwards tokenizer truncation and padding options through
 The `torch` KDA backend resolves the original reference callable even when Hub
 kernels wrap it as a module; it does not silently dispatch to an external Triton
 implementation. Unknown wrappers fail explicitly rather than changing backend.
+The upstream Transformers 5.25 compatibility change disables Hub kernels at
+loading and compression intake. It does not replace the model-specific MTP,
+cache, cumulative-mask, or explicit Torch KDA adapters needed by newer GLM APIs.
+Hub kernel selection and an installed FLA fallback are separate dispatch layers.
 
 ## Pre-quantized Checkpoints
 

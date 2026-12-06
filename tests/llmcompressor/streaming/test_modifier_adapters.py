@@ -224,7 +224,7 @@ def test_e5_executes_two_targets_and_reloads_checkpoint(tmp_path, monkeypatch, k
         assert tensors[f"{prefix}.weight_scale"].isfinite().all()
         assert tensors[f"{prefix}.weight_scale"].numel() > 0
     model = Qwen3ForCausalLM.from_pretrained(
-        output, local_files_only=True, dtype=torch.float32
+        output, local_files_only=True, dtype=torch.float32, use_kernels=False
     ).eval()
     with torch.no_grad():
         assert model(**next(iter(_data()))).logits.isfinite().all()
@@ -388,7 +388,7 @@ def test_autoround_int8_checkpoint_reloads(tmp_path):
     tensors = _tensors(output)
     assert tensors["model.layers.0.self_attn.q_proj.weight_scale"].isfinite().all()
     model = Qwen3ForCausalLM.from_pretrained(
-        output, local_files_only=True, dtype=torch.float32
+        output, local_files_only=True, dtype=torch.float32, use_kernels=False
     ).eval()
     scheme = model.model.layers[0].self_attn.q_proj.quantization_scheme
     assert scheme.weights.num_bits == 8
@@ -410,7 +410,7 @@ def test_e5_executes_on_accelerator(tmp_path, kind, dtype):
     assert tensors["model.layers.1.self_attn.q_proj.weight_scale"].isfinite().all()
     assert tensors["model.layers.0.input_layernorm.weight"].dtype == dtype
     model = Qwen3ForCausalLM.from_pretrained(
-        output, local_files_only=True, dtype=dtype
+        output, local_files_only=True, dtype=dtype, use_kernels=False
     ).eval()
     with torch.no_grad():
         assert model(**next(iter(_data()))).logits.isfinite().all()
@@ -419,7 +419,9 @@ def test_e5_executes_on_accelerator(tmp_path, kind, dtype):
 @pytest.mark.parametrize("kind", ["qad", "autosmooth"])
 def test_e5_rejects_shared_parameters_outside_target(tmp_path, kind):
     checkpoint = _checkpoint(tmp_path)
-    model = Qwen3ForCausalLM.from_pretrained(checkpoint, local_files_only=True)
+    model = Qwen3ForCausalLM.from_pretrained(
+        checkpoint, local_files_only=True, use_kernels=False
+    )
     model.model.layers[1].self_attn.q_proj.weight = (
         model.model.layers[0].self_attn.q_proj.weight
     )

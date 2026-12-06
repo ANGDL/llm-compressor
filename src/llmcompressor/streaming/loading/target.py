@@ -19,6 +19,7 @@ from llmcompressor.streaming.materialization import (
     WeightMaterializer,
     materialize_weights,
 )
+from llmcompressor.utils.helpers import disable_hf_kernels
 
 from .host_memory import HostMemoryBudget
 
@@ -82,6 +83,7 @@ def build_meta_model(
             model = factory(*args, **kwargs)
     if not isinstance(model, nn.Module):
         raise TypeError("Meta model factory must return torch.nn.Module")
+    disable_hf_kernels(model)
     return model
 
 

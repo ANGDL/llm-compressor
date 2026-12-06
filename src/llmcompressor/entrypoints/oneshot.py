@@ -9,6 +9,7 @@ with various pipeline configurations for efficient model optimization.
 
 from __future__ import annotations
 
+import copy
 import os
 from contextlib import ExitStack, suppress
 from datetime import datetime
@@ -49,13 +50,12 @@ from llmcompressor.transformers.compression.mtp import (
     has_mtp_in_checkpoint,
     validate_mtp_copy_source,
 )
-from llmcompressor.utils.helpers import use_eager_attention
+from llmcompressor.utils.helpers import disable_hf_kernels, use_eager_attention
 
 __all__ = ["Oneshot", "oneshot"]
 
 if TYPE_CHECKING:
     from datasets import Dataset, DatasetDict
-
     from llmcompressor.recipe import RecipeInput
 
 
@@ -292,6 +292,8 @@ class Oneshot:
         session = active_session()
         session.reset()
 
+        disable_hf_kernels(self.model)
+
         model_was_linearized = len(get_non_linearized_moes(self.model)) > 0
         if model_was_linearized:
             logger.warning(
@@ -310,6 +312,11 @@ class Oneshot:
             if self.use_eager_attention:
                 stack.enter_context(use_eager_attention(self.model))
 
+            # Modifiers may adjust dataset arguments in place during calibration
+            # (e.g. AutoRoundModifier forces propagate_error=False). State holds a
+            # copy, and the pipelines below are run with that same copy, so such
+            # adjustments take effect without mutating the user's arguments
+            session.state.dataset_args = copy.copy(self.dataset_args)
             session.state.layerwise_decompression = (
                 self.dataset_args.layerwise_decompression
             )
@@ -352,7 +359,7 @@ class Oneshot:
             pipeline(
                 self.model,
                 calibration_dataloader,
-                self.dataset_args,
+                session.state.dataset_args,
             )
 
         session.finalize()

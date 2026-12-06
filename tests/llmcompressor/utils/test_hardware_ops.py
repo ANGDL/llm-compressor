@@ -194,3 +194,49 @@ def test_duplicate_priority_is_an_error(monkeypatch):
     install(monkeypatch, descriptor(), descriptor(implementation="duplicate"))
     with pytest.raises(ValueError, match="Conflicting"):
         entrypoint()(1)
+
+
+@pytest.mark.parametrize("positional", [False, True])
+def test_provider_defaults_preserve_removed_contract_fields(monkeypatch, positional):
+    calls = []
+
+    def supports(value, norm, removed_buffer):
+        calls.append(("supports", value, norm, removed_buffer))
+        return True
+
+    def invoke(value, norm, removed_buffer):
+        calls.append(("invoke", value, norm, removed_buffer))
+        return value * norm
+
+    def internal(value, norm=2):
+        raise AssertionError("Supported provider must execute")
+
+    install(monkeypatch, descriptor(supports=supports, invoke=invoke))
+    dispatch = hardware_ops.optional_hardware_backend(
+        "example", provider_defaults={"removed_buffer": 0.0}
+    )(internal)
+    result = dispatch(3, 4) if positional else dispatch(3, norm=4)
+
+    assert result == 12
+    assert calls == [("supports", 3, 4, 0.0), ("invoke", 3, 4, 0.0)]
+
+
+@pytest.mark.parametrize("mode", ["auto", "native", "torch"])
+def test_provider_defaults_do_not_change_internal_fallback(monkeypatch, mode):
+    calls = []
+
+    def supports(value, norm, removed_buffer):
+        calls.append((value, norm, removed_buffer))
+        return False
+
+    def internal(value, norm=2):
+        return value * norm
+
+    monkeypatch.setenv("LLMCOMPRESSOR_OPS_BACKEND", mode)
+    install(monkeypatch, descriptor(supports=supports))
+    dispatch = hardware_ops.optional_hardware_backend(
+        "example", provider_defaults={"removed_buffer": 0.0}
+    )(internal)
+
+    assert dispatch(3) == 6
+    assert calls == ([(3, 2, 0.0)] if mode == "auto" else [])

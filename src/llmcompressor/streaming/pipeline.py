@@ -56,6 +56,7 @@ from .artifacts import (
     fingerprint_checkpoint,
     fingerprint_json,
 )
+from .calibration import named_calibration_modules
 from .checkpoint import (
     AsyncDirectSafetensorsWriter,
     DirectSafetensorsWriter,
@@ -774,7 +775,9 @@ def _modifier_update(
                 else nullcontext()
             )
             with context:
-                LifecycleCallbacks.sequential_epoch_end(list(modules))
+                LifecycleCallbacks.sequential_epoch_end(
+                    named_calibration_modules(active_session().state.model, modules)
+                )
             update_parallelism = "serial-contract"
     for adapter in adapters:
         adapter.after_update(modules)

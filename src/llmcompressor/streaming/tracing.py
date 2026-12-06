@@ -258,7 +258,6 @@ class TracedBoundaryAdapter:
                 torch.no_grad(),
                 disable_cache(self.model),
                 eval_context(self.model),
-                disable_hf_kernels(self.model),
                 _traced_runtime_context(),
             ):
                 for batch in batch_iterator:
@@ -283,7 +282,6 @@ class TracedBoundaryAdapter:
             torch.no_grad(),
             disable_cache(self.model),
             eval_context(self.model),
-            disable_hf_kernels(self.model),
             _traced_runtime_context(),
         ):
             while True:
@@ -511,6 +509,7 @@ def trace_streaming_boundaries(
 ) -> TracedBoundaryAdapter:
     """Trace model boundaries with the same implementation used by oneshot."""
 
+    disable_hf_kernels(model)
     plan = trace_sequential_plan(
         model,
         dict(sample_batch),
