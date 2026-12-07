@@ -54,6 +54,7 @@ from llmcompressor.modeling.qwen4 import (
 from llmcompressor.modifiers.gptq import GPTQModifier
 from llmcompressor.modifiers.quantization import QuantizationModifier
 from llmcompressor.streaming import streaming_oneshot
+from llmcompressor.utils import ImatrixFallbackStats
 
 
 def _preprocess_calibration(
@@ -298,37 +299,38 @@ def main() -> None:
     modifier_type = GPTQModifier if args.use_gptq_quantization else QuantizationModifier
     recipe = [modifier_type(config_groups=config_groups, ignore=ignores)]
 
-    output = streaming_oneshot(
-        model=args.model_id,
-        model_config=source_config,
-        model_factory=partial(
-            create_qwen4_model,
-            checkpoint=args.model_id,
-            cpu_ple_embeddings=cpu_ple_embeddings,
-        ),
-        tokenizer=processor,
-        dataset=calibration_dataloader,
-        recipe=recipe,
-        output_dir=args.output_dir,
-        work_dir=args.work_dir,
-        num_calibration_samples=args.num_calibration_samples,
-        max_seq_length=args.max_sequence_length,
-        batch_size=1,
-        shuffle_calibration_samples=False,
-        seed=args.seed,
-        moe_calibrate_all_experts=args.moe_calibrate_all_experts,
-        device=args.device,
-        expert_parallel_devices=args.expert_parallel_devices,
-        expert_parallel_token_budget=args.expert_parallel_token_budget,
-        materializer=Qwen4FusedExpertMaterializer(
-            skip_ple_embeddings=cpu_ple_embeddings
-        ),
-        checkpoint_progress=args.checkpoint_progress,
-        async_save=args.async_save,
-        propagate_error=args.propagate_error,
-        overwrite_output=args.overwrite_output,
-        pack_to_int8=args.w4a8,
-    )
+    with ImatrixFallbackStats():
+        output = streaming_oneshot(
+            model=args.model_id,
+            model_config=source_config,
+            model_factory=partial(
+                create_qwen4_model,
+                checkpoint=args.model_id,
+                cpu_ple_embeddings=cpu_ple_embeddings,
+            ),
+            tokenizer=processor,
+            dataset=calibration_dataloader,
+            recipe=recipe,
+            output_dir=args.output_dir,
+            work_dir=args.work_dir,
+            num_calibration_samples=args.num_calibration_samples,
+            max_seq_length=args.max_sequence_length,
+            batch_size=1,
+            shuffle_calibration_samples=False,
+            seed=args.seed,
+            moe_calibrate_all_experts=args.moe_calibrate_all_experts,
+            device=args.device,
+            expert_parallel_devices=args.expert_parallel_devices,
+            expert_parallel_token_budget=args.expert_parallel_token_budget,
+            materializer=Qwen4FusedExpertMaterializer(
+                skip_ple_embeddings=cpu_ple_embeddings
+            ),
+            checkpoint_progress=args.checkpoint_progress,
+            async_save=args.async_save,
+            propagate_error=args.propagate_error,
+            overwrite_output=args.overwrite_output,
+            pack_to_int8=args.w4a8,
+        )
     processor.save_pretrained(output)
     restore_tokenizer_files(args.model_id, Path(output))
     if quantize_ple:

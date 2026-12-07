@@ -13,6 +13,7 @@ from torch import nn
 from llmcompressor.core import Event, EventType, State
 from llmcompressor.modifiers.quantization import QuantizationModifier
 from llmcompressor.modifiers.quantization.calibration import initialize_observer
+from llmcompressor.utils import ImatrixFallbackStats
 
 
 class _FakeDecoderLayer(nn.Module):
@@ -71,6 +72,31 @@ def test_initialize_quantization_rejects_unrelated_scale_dtype():
 
     with pytest.raises(ValueError, match="supported dtypes"):
         modifier.initialize_quantization(model)
+
+
+def test_sequential_epoch_end_registers_full_module_names_for_imatrix_stats():
+    model = nn.Sequential(nn.Linear(10, 10), nn.Linear(10, 10))
+    args = QuantizationArgs(num_bits=8, type="int", symmetric=True, strategy="tensor")
+    for layer in model:
+        initialize_module_for_quantization(
+            layer, QuantizationScheme(targets=[], weights=args)
+        )
+        initialize_observer(layer, "weight")
+    modifier = QuantizationModifier(targets="Linear", scheme="FP8")
+    state = State(model=model)
+    modifier.on_initialize(state)
+    modifier.on_calibration_start(state, None)
+    ImatrixFallbackStats._module_name_by_id.clear()
+
+    with ImatrixFallbackStats():
+        modifier.on_sequential_epoch_end(
+            state,
+            Event(type_=EventType.SEQUENTIAL_EPOCH_END),
+            modules={"block.0": model[0], "block.1": model[1]},
+        )
+        assert ImatrixFallbackStats._module_name_by_id[id(model[0])] == "block.0"
+        assert ImatrixFallbackStats._module_name_by_id[id(model[1])] == "block.1"
+    ImatrixFallbackStats._module_name_by_id.clear()
 
 
 def test_sequential_epoch_end_only_observes_passed_modules():

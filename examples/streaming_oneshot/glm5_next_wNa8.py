@@ -63,6 +63,7 @@ from llmcompressor.datasets import (
 from llmcompressor.modifiers.gptq import GPTQModifier
 from llmcompressor.modifiers.quantization import QuantizationModifier
 from llmcompressor.streaming import WeightMap, streaming_oneshot
+from llmcompressor.utils import ImatrixFallbackStats
 from llmcompressor.utils.fusion_backend import (
     KDA_WINDOW_TOKENS_ENV,
     load_fusion_provider,
@@ -484,29 +485,30 @@ def main() -> None:
         prepare_streaming_moe(model)
         return model
 
-    streaming_oneshot(
-        model=args.model_id,
-        model_config=config,
-        model_factory=model_factory,
-        dataset=calibration_dataloader,
-        tokenizer=tokenizer,
-        recipe=recipe,
-        output_dir=args.output_dir,
-        work_dir=args.work_dir,
-        num_calibration_samples=args.num_calibration_samples,
-        max_seq_length=args.max_sequence_length,
-        batch_size=args.batch_size,
-        seed=args.seed,
-        device=args.device,
-        moe_calibrate_all_experts=args.moe_calibrate_all_experts,
-        expert_parallel_devices=args.expert_parallel_devices,
-        expert_parallel_token_budget=args.expert_parallel_token_budget,
-        checkpoint_progress=args.checkpoint_progress,
-        async_save=args.async_save,
-        propagate_error=args.propagate_error,
-        overwrite_output=args.overwrite_output,
-        pack_to_int8=True,
-    )
+    with ImatrixFallbackStats():
+        streaming_oneshot(
+            model=args.model_id,
+            model_config=config,
+            model_factory=model_factory,
+            dataset=calibration_dataloader,
+            tokenizer=tokenizer,
+            recipe=recipe,
+            output_dir=args.output_dir,
+            work_dir=args.work_dir,
+            num_calibration_samples=args.num_calibration_samples,
+            max_seq_length=args.max_sequence_length,
+            batch_size=args.batch_size,
+            seed=args.seed,
+            device=args.device,
+            moe_calibrate_all_experts=args.moe_calibrate_all_experts,
+            expert_parallel_devices=args.expert_parallel_devices,
+            expert_parallel_token_budget=args.expert_parallel_token_budget,
+            checkpoint_progress=args.checkpoint_progress,
+            async_save=args.async_save,
+            propagate_error=args.propagate_error,
+            overwrite_output=args.overwrite_output,
+            pack_to_int8=True,
+        )
 
 
 if __name__ == "__main__":

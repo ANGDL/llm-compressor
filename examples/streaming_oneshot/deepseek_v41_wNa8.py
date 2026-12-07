@@ -67,6 +67,7 @@ from llmcompressor.streaming import (
     get_higgs_config_streaming,
     streaming_oneshot,
 )
+from llmcompressor.utils import ImatrixFallbackStats
 
 _WO_A_PATTERN = r"re:.*\.attn\.wo_a$"
 _ENGRAM_WKV_PATTERN = r"re:.*\.engram\.wkv$"
@@ -793,29 +794,30 @@ def main():
         else QuantizationModifier(config_groups=groups, ignore=ignores)
     )
 
-    result = streaming_oneshot(
-        model=args.model_id,
-        model_config=config,
-        model_factory=factory,
-        dataset=_load_dataset(args, tokenizer, config),
-        tokenizer=tokenizer,
-        recipe=[modifier],
-        output_dir=args.output_dir,
-        work_dir=args.work_dir,
-        num_calibration_samples=args.num_calibration_samples,
-        max_seq_length=args.max_sequence_length,
-        batch_size=args.batch_size,
-        shuffle_calibration_samples=False,
-        device=args.device,
-        expert_parallel_devices=args.expert_parallel_devices,
-        expert_parallel_token_budget=args.expert_parallel_token_budget,
-        moe_calibrate_all_experts=args.moe_calibrate_all_experts,
-        materializer=materializer,
-        checkpoint_progress=args.checkpoint_progress,
-        async_save=args.async_save,
-        propagate_error=args.propagate_error,
-        pack_to_int8=True,
-    )
+    with ImatrixFallbackStats():
+        result = streaming_oneshot(
+            model=args.model_id,
+            model_config=config,
+            model_factory=factory,
+            dataset=_load_dataset(args, tokenizer, config),
+            tokenizer=tokenizer,
+            recipe=[modifier],
+            output_dir=args.output_dir,
+            work_dir=args.work_dir,
+            num_calibration_samples=args.num_calibration_samples,
+            max_seq_length=args.max_sequence_length,
+            batch_size=args.batch_size,
+            shuffle_calibration_samples=False,
+            device=args.device,
+            expert_parallel_devices=args.expert_parallel_devices,
+            expert_parallel_token_budget=args.expert_parallel_token_budget,
+            moe_calibrate_all_experts=args.moe_calibrate_all_experts,
+            materializer=materializer,
+            checkpoint_progress=args.checkpoint_progress,
+            async_save=args.async_save,
+            propagate_error=args.propagate_error,
+            pack_to_int8=True,
+        )
     tokenizer.save_pretrained(result)
     print(f"Saved V4.1 {args.quant_mode.upper()} checkpoint to {result}")
 

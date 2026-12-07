@@ -18,6 +18,7 @@ from llmcompressor.modifiers.quantization.calibration import (
 from llmcompressor.modifiers.quantization.quantization.mixin import QuantizationMixin
 from llmcompressor.observers import ACTIVATION_OBS
 from llmcompressor.utils.dist import broadcast_qparams_and_cleanup
+from llmcompressor.utils.imatrix_fallback_stats import ImatrixFallbackStats
 
 __all__ = ["QuantizationModifier"]
 
@@ -101,6 +102,7 @@ class QuantizationModifier(Modifier, QuantizationMixin):
     def on_sequential_epoch_end(
         self, state: State, event: Event, modules: dict[str, torch.nn.Module], **kwargs
     ):
+        ImatrixFallbackStats.register_modules(modules)
         modules = [module for module in modules.values() if is_module_quantized(module)]
         self.sync_obs_act_stats(modules)
         update_qparams(modules, ACTIVATION_OBS)

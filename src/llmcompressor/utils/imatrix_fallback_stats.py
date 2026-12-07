@@ -88,6 +88,14 @@ class ImatrixFallbackStats:
             ImatrixFallbackStats._sink_id = None
         ImatrixFallbackStats._hooks_installed = False
 
+    @classmethod
+    def register_modules(cls, modules) -> None:
+        """Register full module names before observers validate importance."""
+        if not cls._hooks_installed:
+            return
+        for name, module in modules.items():
+            cls._module_name_by_id[id(module)] = name
+
     def print_summary(self) -> None:
         """Print a summary of fallback warnings grouped by category and module."""
         print("\n[imatrix_mse] fallback summary")
@@ -204,17 +212,17 @@ def _install_class_patches():
     original_validate = IMatrixMSEObserver._get_validated_importance
 
     def _attach_with_module_name(self, module):
-        self._imatrix_script_module_name = (
-            ImatrixFallbackStats._module_name_by_id.get(
-                id(module),
-                module.__class__.__name__,
-            )
+        self._imatrix_module_id = id(module)
+        self._imatrix_script_module_name = ImatrixFallbackStats._module_name_by_id.get(
+            self._imatrix_module_id,
+            module.__class__.__name__,
         )
         return original_attach(self, module)
 
     def _validate_with_stats(self, observed):
-        module_name = getattr(
-            self, "_imatrix_script_module_name", "<unknown>"
+        module_name = ImatrixFallbackStats._module_name_by_id.get(
+            getattr(self, "_imatrix_module_id", None),
+            getattr(self, "_imatrix_script_module_name", "<unknown>"),
         )
         token = ImatrixFallbackStats._current_module.set(module_name)
         try:

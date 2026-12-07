@@ -72,9 +72,7 @@ class TestWarningSink:
         _reset_class_state()
         ImatrixFallbackStats._current_module.set("model.layers.1")
         _imatrix_warning_sink(
-            _FakeMessage(
-                "imatrix_mse: all zeros. Falling back to uniform MSE."
-            )
+            _FakeMessage("imatrix_mse: all zeros. Falling back to uniform MSE.")
         )
         assert ImatrixFallbackStats._all_zero["model.layers.1"] == 1
         assert len(ImatrixFallbackStats._no_importance) == 0
@@ -85,8 +83,7 @@ class TestWarningSink:
         ImatrixFallbackStats._current_module.set("model.layers.2")
         _imatrix_warning_sink(
             _FakeMessage(
-                "imatrix_mse: contains non-finite values."
-                " Falling back to uniform MSE."
+                "imatrix_mse: contains non-finite values. Falling back to uniform MSE."
             )
         )
         assert ImatrixFallbackStats._other["model.layers.2"] == 1
@@ -361,6 +358,29 @@ class TestIntegrationWithObserver:
 
         stats.remove_hooks()
 
+    def test_late_module_registration_updates_validation_name(self):
+        """Names registered after attach are used when importance is validated."""
+        from compressed_tensors.quantization import QuantizationArgs
+
+        from llmcompressor.observers.imatrix import IMatrixMSEObserver
+
+        stats = ImatrixFallbackStats()
+        stats.install_hooks()
+        module = nn.Linear(16, 32, bias=False)
+        args = QuantizationArgs(
+            observer="imatrix_mse",
+            strategy="channel",
+        )
+        observer = IMatrixMSEObserver(base_name="weight", args=args)
+        observer.attach(module)
+        ImatrixFallbackStats.register_modules({"model.layers.0.proj": module})
+
+        observer.update_statistics_from_observed(module.weight.data.clone())
+
+        assert ImatrixFallbackStats._no_importance["model.layers.0.proj"] >= 1
+        assert "Linear" not in ImatrixFallbackStats._no_importance
+        stats.remove_hooks()
+
     def test_context_var_isolation(self):
         """ContextVar correctly isolates module names between calls."""
         _reset_class_state()
@@ -385,9 +405,7 @@ class TestIntegrationWithObserver:
         # Now for mod_b
         token_b = ImatrixFallbackStats._current_module.set("layer.b")
         _imatrix_warning_sink(
-            _FakeMessage(
-                "imatrix_mse: all zeros. Falling back to uniform MSE."
-            )
+            _FakeMessage("imatrix_mse: all zeros. Falling back to uniform MSE.")
         )
         ImatrixFallbackStats._current_module.reset(token_b)
 

@@ -58,6 +58,17 @@ a CUDA invocation in `auto` mode, the dispatch bridge warns once for that
 operator and parameter combination before retaining the internal fallback.
 This reports scalar search options without reading tensor contents.
 
+The DeepSeek-V4.1, GLM-5.3-Flash, and Qwen3.8/Qwen4 streaming examples install
+`ImatrixFallbackStats` around `streaming_oneshot`. The quantization modifier
+registers the current sequential group's full module names before observers
+validate importance, and the context manager prints a final summary grouped as
+`no importance data available`, `all zeros`, and `other`. A `no importance`
+entry means at least one module had no calibration importance and its weight
+scale search used uniform MSE instead of the measured importance weights. This
+is a quantization-quality diagnostic, separate from native-provider selection:
+verify the selected `imatrix_search` implementation from the provider log
+independently.
+
 Current iMatrix defaults (`grid=100`, `norm=2.8`, and magnitude normalization)
 require a provider supporting that mathematical objective. The older P800
 integer-norm, 32-candidate kernel cannot be enabled by casting the norm or
