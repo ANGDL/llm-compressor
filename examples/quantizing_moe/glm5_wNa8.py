@@ -19,10 +19,9 @@ from compressed_tensors.quantization.quant_args import (
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from datasets import concatenate_datasets, load_dataset
-from llmcompressor import oneshot
 from llmcompressor.logger import LoggerConfig, configure_logger
 from llmcompressor.modeling.glm_moe_dsa import CalibrationGlmMoeDsaMoE  # noqa: F401
-from llmcompressor.modeling.glm_moe_dsa_mtp import attach_mtp_layer
+from llmcompressor.modeling.glm_moe_dsa_mtp import GlmMoeDsaOneshot, attach_mtp_layer
 from llmcompressor.modifiers.gptq import GPTQModifier
 from llmcompressor.modifiers.quantization import QuantizationModifier
 from llmcompressor.pipelines.basic import pipeline as basic_pipeline
@@ -489,9 +488,9 @@ oneshot_kwargs = dict(
 
 if args.observer == "imatrix_mse":
     with imatrix_fallback_stats:
-        oneshot(**oneshot_kwargs)
+        GlmMoeDsaOneshot(**oneshot_kwargs)()
 else:
-    oneshot(**oneshot_kwargs)
+    GlmMoeDsaOneshot(**oneshot_kwargs)()
 
 # Save to disk compressed.
 SAVE_NAME = model_id.rstrip("/").split("/")[-1] + tail_name + "-unpacked"

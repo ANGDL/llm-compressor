@@ -30,11 +30,11 @@ MTP forward formula (mirrors sglang / DeepSeek-V3 NextN design)::
 
 Usage in a quantization script::
 
-    from llmcompressor.modeling.glm_moe_dsa_mtp import attach_mtp_layer
+    from llmcompressor.modeling.glm_moe_dsa_mtp import GlmMoeDsaOneshot, attach_mtp_layer
 
     model = AutoModelForCausalLM.from_pretrained(model_id, ...)
     attach_mtp_layer(model, model_id)
-    # Pass model to oneshot() as usual – MTP decoder Linear layers will be quantized.
+    GlmMoeDsaOneshot(model=model, recipe=recipe, dataset=dataset)()
 """
 
 from __future__ import annotations
@@ -47,12 +47,19 @@ from typing import Optional
 
 import torch
 import torch.nn as nn
+from compressed_tensors.utils import patch_attr
 from safetensors import safe_open
+from torch.fx._symbolic_trace import is_fx_tracing
 from transformers.modeling_outputs import CausalLMOutputWithPast
+from transformers.models.glm_moe_dsa import modeling_glm_moe_dsa
 from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import (
     GlmMoeDsaDecoderLayer,
     GlmMoeDsaRMSNorm,
 )
+
+from llmcompressor.entrypoints.oneshot import Oneshot
+
+_COMPRESSION_MASK_FACTORY = getattr(modeling_glm_moe_dsa, "create_compression_mask", None)
 
 # ---------------------------------------------------------------------------
 # Checkpoint helpers
@@ -163,6 +170,29 @@ def _fuse_moe_expert_weights(
 # MTP layer module
 # ---------------------------------------------------------------------------
 
+def _build_mtp_attention_mask(config, hidden_states, position_ids, padding_mask):
+    if _COMPRESSION_MASK_FACTORY is not None:
+        if padding_mask is not None:
+            if not isinstance(padding_mask, torch.Tensor) or padding_mask.ndim != 2:
+                raise ValueError("GLM-5 MTP calibration expects a 2D padding mask")
+            padding_mask = padding_mask[:, :-1].bool() & padding_mask[:, 1:].bool()
+        return _COMPRESSION_MASK_FACTORY(
+            config=config,
+            inputs_embeds=hidden_states,
+            attention_mask=padding_mask,
+            cache=None,
+        )
+
+    key_positions = position_ids[:, None, None, :]
+    query_positions = position_ids[:, None, :, None]
+    batch_size, seq_length = hidden_states.shape[:2]
+    mask = hidden_states.new_zeros((batch_size, 1, seq_length, seq_length))
+    mask = mask.masked_fill(key_positions > query_positions, -1e4)
+    if padding_mask is not None:
+        mask = mask.masked_fill(padding_mask[:, None, None, 1:] == 0, -1e4)
+    return mask
+
+
 class GlmMoeDsaMTPLayer(GlmMoeDsaDecoderLayer):
     """
     One MTP (Multi-Token Prediction) layer for GLM-5.
@@ -226,6 +256,7 @@ class GlmMoeDsaMTPLayer(GlmMoeDsaDecoderLayer):
             extended = config
 
         super().__init__(extended, layer_idx=mtp_layer_idx)
+        self.mtp_config = extended
         hidden_size = config.hidden_size
         self.enorm = GlmMoeDsaRMSNorm(hidden_size, eps=config.rms_norm_eps)
         self.hnorm = GlmMoeDsaRMSNorm(hidden_size, eps=config.rms_norm_eps)
@@ -259,6 +290,9 @@ class GlmMoeDsaMTPLayer(GlmMoeDsaDecoderLayer):
         position_embeddings: Optional[tuple] = None,
         **kwargs,
     ) -> torch.Tensor:
+        if not is_fx_tracing() and token_hidden_states.shape[1] == 0:
+            return token_hidden_states
+
         if input_embeds is None:
             if input_ids is None:
                 raise ValueError("Either input_ids or input_embeds must be provided")
@@ -274,6 +308,9 @@ class GlmMoeDsaMTPLayer(GlmMoeDsaDecoderLayer):
         # flows through ``hnorm`` before the shared projection.
         #   eh_proj weight: [H, 2H]  (in=2H, out=H)
         mtp_hidden = self.eh_proj(mtp_input)
+        attention_mask = _build_mtp_attention_mask(
+            self.mtp_config, mtp_hidden, position_ids, attention_mask
+        )
 
         mtp_out = super().forward(
             mtp_hidden,
@@ -291,6 +328,17 @@ class GlmMoeDsaMTPLayer(GlmMoeDsaDecoderLayer):
             mtp_out = mtp_out[0]
 
         return self.shared_head.norm(mtp_out)
+
+
+class GlmMoeDsaOneshot(Oneshot):
+    """Calibrate a GLM model whose MTP forward is installed by ``attach_mtp_layer``."""
+
+    def validate_model(self, model):
+        mtp = getattr(model, "mtp", None)
+        if isinstance(mtp, GlmMoeDsaMTPLayer) and model.model.layers[-1] is mtp:
+            with patch_attr(self, "recipe", None):
+                return super().validate_model(model)
+        return super().validate_model(model)
 
 
 # ---------------------------------------------------------------------------
@@ -439,33 +487,9 @@ def attach_mtp_layer(model, model_path: str) -> None:
         # NextN consumes token t+1 together with the target hidden at t. The
         # first token has no preceding target hidden and is excluded.
         mtp_hidden_states = hidden_states[:, :-1, :]
-        mtp_position_ids = position_ids[:, 1:]
+        mtp_position_ids = position_ids[..., 1:]
         mtp_input_ids = input_ids[:, 1:] if input_ids is not None else None
         mtp_input_embeds = inputs_embeds[:, 1:] if inputs_embeds is not None else None
-
-        # Build an explicit additive mask. With shifted absolute position IDs,
-        # GlmMoeDsaAttention's mask=None fallback compares local key indices
-        # against absolute positions and exposes one future token. The generic
-        # SDPA mask helper can also optimize an all-valid causal mask to None.
-        key_positions = mtp_position_ids[:, None, None, :]
-        query_positions = mtp_position_ids[:, None, :, None]
-        mtp_attention_mask = mtp_hidden_states.new_zeros(
-            (
-                mtp_hidden_states.shape[0],
-                1,
-                mtp_hidden_states.shape[1],
-                mtp_hidden_states.shape[1],
-            )
-        )
-        mtp_attention_mask = mtp_attention_mask.masked_fill(
-            key_positions > query_positions, -1e4
-        )
-        if attention_mask is not None:
-            mtp_padding_mask = attention_mask[:, 1:]
-            mtp_attention_mask = mtp_attention_mask.masked_fill(
-                mtp_padding_mask[:, None, None, :] == 0,
-                -1e4,
-            )
 
         mtp_position_embeddings = self.model.rotary_emb(
             mtp_hidden_states, mtp_position_ids
@@ -475,7 +499,7 @@ def attach_mtp_layer(model, model_path: str) -> None:
             input_ids=mtp_input_ids,
             input_embeds=mtp_input_embeds,
             embed_tokens=self.model.embed_tokens,
-            attention_mask=mtp_attention_mask,
+            attention_mask=attention_mask,
             position_ids=mtp_position_ids,
             past_key_values=None,
             cache_position=None,
