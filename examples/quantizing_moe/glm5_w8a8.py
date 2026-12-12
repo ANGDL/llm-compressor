@@ -357,7 +357,6 @@ else:
 
 ignores = [
     # Keep the MTP projection in BF16 for downstream NextN loaders.
-    "re:^mtp\\.eh_proj$",
     "re:.*eh_proj$",
     "re:.*mlp.gate$",
     "re:.*embed_tokens$",
@@ -391,6 +390,7 @@ _indexer_types: list[str] = (
     else ["full"] * model.config.num_hidden_layers
 )
 _full_layer_idx = [i for i, t in enumerate(_indexer_types) if t == "full"]
+_full_layer_idx.append(model.config.num_hidden_layers)
 _shared_layer_idx = [i for i, t in enumerate(_indexer_types) if t == "shared"]
 
 
@@ -399,13 +399,7 @@ def _alt(idxs: list[int]) -> str:
     return "(?:" + "|".join(str(i) for i in idxs) + ")"
 
 
-# full 前缀：匹配主模型里所有 "full" 层 + 通过 attach_mtp_layer 挂上的 mtp.decoder.*
-# （MTP 解码器自带完整的 indexer 权重，被强制配为 "full"）。
-_full_prefix = (
-    rf"(?:^model\.layers\.{_alt(_full_layer_idx)}\.|^mtp\.decoder\.)"
-    if _full_layer_idx
-    else r"^mtp\.decoder\."
-)
+_full_prefix = rf"^model\.layers\.{_alt(_full_layer_idx)}\."
 # shared 前缀：仅在 GLM-5.2 上非空。
 _shared_prefix = (
     rf"^model\.layers\.{_alt(_shared_layer_idx)}\."

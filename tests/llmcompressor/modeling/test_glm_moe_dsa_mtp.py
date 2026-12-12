@@ -27,6 +27,7 @@ class _Backbone(nn.Module):
     def __init__(self):
         super().__init__()
         self.embed_tokens = nn.Embedding(32, 1)
+        self.layers = nn.ModuleList(nn.Identity() for _ in range(4))
         self.rotary_calls = []
 
     def forward(self, input_ids=None, inputs_embeds=None, **kwargs):
@@ -135,7 +136,7 @@ def test_attached_forward_exposes_mtp_to_sequential_tracer(monkeypatch):
     subgraphs = trace_subgraphs(
         model,
         sample_input,
-        sequential_targets=["_RecordingMTPLayer"],
+        sequential_targets=model._no_split_modules,
         ignore=[],
     )
 
@@ -144,4 +145,6 @@ def test_attached_forward_exposes_mtp_to_sequential_tracer(monkeypatch):
         for subgraph in subgraphs
         for node in subgraph.graph.find_nodes(op="call_module")
     ]
-    assert "mtp" in traced_targets
+    assert traced_targets.count("model.layers.4") == 1
+    assert model.get_submodule("model.layers.4") is model.mtp
+    assert "mtp" not in dict(model.named_modules())

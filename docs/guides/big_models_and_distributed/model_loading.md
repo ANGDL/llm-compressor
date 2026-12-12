@@ -72,8 +72,10 @@ The [MTP examples](https://github.com/vllm-project/llm-compressor/tree/main/exam
 
 1. `load_context()` defaults to `load_mtp=True`. During `from_pretrained()`, `load_with_mtp_model()` loads supported MTP layers with Transformers' `MtpModel` and attaches them as `model.mtp` before MoE conversion and offloading. Models whose config does not declare MTP load normally.
 2. `_finalize_mtp_weight_conversions()` preserves the mapping between MTP module names and checkpoint names after MoE conversion, so saving can restore the original checkpoint names.
-3. Before applying the recipe, `oneshot()` calls `validate_model()` to check its targets and ignores. Quantization targeting MTP must use a data-free scheme such as `FP8_DYNAMIC`; methods requiring calibration are rejected. The recipe then applies to matching backbone and MTP modules.
+3. Before applying the recipe, `oneshot()` calls `validate_model()` to check its targets and ignores. MTP attached by the generic loader supports data-free schemes such as `FP8_DYNAMIC`.
 4. `save_pretrained()` serializes loaded MTP with the rest of the model.
+
+The GLM-5.3 `examples/quantizing_moe/glm5_wNa8.py` example uses a model-specific adapter. It attaches MTP at the checkpoint layer index and runs it during calibration, so the backbone and MTP use the same modifier and observer.
 
 Temporary Transformers architecture adapters live in `transformers/compression/mtp_compat/`, with config aliases and checkpoint mappings in a separate module per architecture. The shared loader selects an adapter by model type and otherwise uses upstream `MtpModel`; each adapter can be removed once upstream supports loading and round-trip saving for that architecture.
 

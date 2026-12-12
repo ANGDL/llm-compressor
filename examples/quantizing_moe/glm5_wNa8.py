@@ -8,9 +8,17 @@ import sys
 from contextlib import contextmanager
 
 import torch
-from datasets import concatenate_datasets, load_dataset
+from compressed_tensors.offload import load_offloaded_model
+from compressed_tensors.offload.dispatch import dispatch_model as _dispatch_model
+from compressed_tensors.quantization import QuantizationScheme
+from compressed_tensors.quantization.quant_args import (
+    QuantizationArgs,
+    QuantizationStrategy,
+    QuantizationType,
+)
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from datasets import concatenate_datasets, load_dataset
 from llmcompressor import oneshot
 from llmcompressor.logger import LoggerConfig, configure_logger
 from llmcompressor.modeling.glm_moe_dsa import CalibrationGlmMoeDsaMoE  # noqa: F401
@@ -20,15 +28,6 @@ from llmcompressor.modifiers.quantization import QuantizationModifier
 from llmcompressor.pipelines.basic import pipeline as basic_pipeline
 from llmcompressor.pipelines.data_free import pipeline as data_free_pipeline
 from llmcompressor.utils import ImatrixFallbackStats
-
-from compressed_tensors.offload import load_offloaded_model
-from compressed_tensors.offload.dispatch import dispatch_model as _dispatch_model
-from compressed_tensors.quantization import QuantizationScheme
-from compressed_tensors.quantization.quant_args import (
-    QuantizationArgs,
-    QuantizationStrategy,
-    QuantizationType,
-)
 
 configure_logger(LoggerConfig(console_log_level="DEBUG"))
 
@@ -366,7 +365,6 @@ else:
 
 ignores = [
     # Keep the MTP projection in BF16 for downstream NextN loaders.
-    "re:^mtp\\.eh_proj$",
     "re:.*eh_proj$",
     "re:.*mlp.gate$",
     "re:.*embed_tokens$",
