@@ -63,17 +63,16 @@ def trace_sequential_plan(
     target_indices = []
     covered_modules = set()
     for index, subgraph in enumerate(subgraphs):
-        covered_modules.update(subgraph.submodules(model))
-        targets = [
-            module
-            for module in subgraph.submodules(model, recurse=False)
-            if module in matched
-        ]
-        if not targets:
-            continue
-        for target in targets:
-            target_names.append(matched_names[target])
-            target_indices.append(index)
+        subgraph_targets = set()
+        for node in subgraph.graph.nodes:
+            if node.op != "call_module":
+                continue
+            module = model.get_submodule(node.target)
+            covered_modules.update(module.modules())
+            if module in matched and module not in subgraph_targets:
+                target_names.append(matched_names[module])
+                target_indices.append(index)
+                subgraph_targets.add(module)
 
     uncovered_target_names = [
         name for module, name in matched_names.items() if module not in covered_modules

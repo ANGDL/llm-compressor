@@ -763,8 +763,8 @@ Unlike sequential `oneshot`, whose default is `True`, streaming defaults to
 keep their adapter-specific behavior and require `None`; explicit overrides
 and the advanced fixed-boundary mode are not supported for those recipes.
 
-For the DeepSeek V4.1 example, use `--no-propagate-error` to request calibration
-output reuse or `--propagate-error` to request the second forward. With RTN the
+For the DeepSeek V4.1 and Kimi K3 examples, use `--no-propagate-error` to request
+calibration output reuse or `--propagate-error` to request the second forward. With RTN the
 explicit `True` request is downgraded with a warning; with GPTQ it remains
 `True`. The resolved policy is logged and recorded in the manifest and run
 fingerprint. Resume and `finalize_only` must use the same resolved policy;
@@ -1211,26 +1211,50 @@ materialized and remain resident for the full target lifecycle. This is the
 default policy and matches the residency behavior of sequential `oneshot()`.
 
 For Kimi K3, the materializer reads each expert's `weight_packed` and
-`weight_scale`, decodes it to BF16 in the CPU prefetch worker, and transfers the
-complete decoder target to the execution device before calibration. It must not
-install per-expert forward wrappers or load experts from the checkpoint during a
-forward pass.
+`weight_scale` and decodes them to BF16 during CPU weight preparation. With the
+default single-device RTN recipe, the complete decoder target is transferred to
+the execution device before calibration. Single-device GPTQ traces smaller
+targets so Hessians can be released between updates. With EP, routed expert
+weights and calibration state stay on their assigned owner while shared model
+state runs on the first device.
 
 At sequence length 2048 with top-16 routing, nearly every one of Kimi K3's 896
 experts can be active. Treating `moe_calibrate_all_experts=False` as a memory or
 I/O optimization is therefore unsafe; it only changes the routing semantics for
 experts with no selected tokens.
 
-### Future expert parallelism
+### Kimi K3 WNA8 with Expert Parallelism
 
-Expert parallelism is a future execution-placement feature, not a prefetch
-feature. It will distribute one resident MoE target across a device group and
-add token scatter, expert execution, output gather, and observer reduction.
+```bash
+python examples/streaming_oneshot/kimi_k3_wNa8.py \
+  --model-id /path/to/K3 \
+  --dataset-id lmms-lab/flickr30k \
+  --output-dir /path/to/K3-WNA8-GPTQ \
+  --expert-parallel-devices cuda:0 cuda:1 \
+  --use-gptq-quantization
+```
 
-No expert-parallel CLI is exposed until that execution path exists. The current
-implementation preserves a clean boundary between prepared CPU state and target
-placement so a future placement object can replace the single-device move. It
-must not retain `pipeline_devices` as a placeholder for expert parallelism.
+The example enables single-process EP with two or more distinct CUDA devices.
+The listed first device is the execution device. If you also pass `--device`, it
+must resolve to that device. `--expert-parallel-token-budget` accepts `auto`
+(the default) or a positive per-owner routed token ceiling.
+
+`--use-gptq-quantization` also works on one device. Without it, the example uses
+iMatrix RTN. Both recipes use `imatrix_mse` and export packed W4A8 routed-expert
+weights under the checkpoint's `w1/w2/w3` keys and W8A8 weights for the other
+selected text projections. GPTQ propagates
+updated-weight outputs by default. Pass `--no-propagate-error` to reuse calibration
+outputs. RTN always reuses calibration outputs.
+
+The example requires a complete local Kimi K3 checkpoint and uses a multimodal
+calibration batch size of 1. When retrying publication with `--finalize-only`,
+reuse the same work directory, recipe, EP device order, token budget, and
+propagation policy.
+
+The tiny BF16 regression exercises single-device streaming and simulates two EP
+owners on CPU for RTN and GPTQ. Full-checkpoint CUDA execution, KDA kernels, and
+loading the quantized checkpoint in the target inference engine require separate
+validation.
 
 ## Modifier lifecycle
 

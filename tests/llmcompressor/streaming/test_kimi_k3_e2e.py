@@ -8,12 +8,22 @@ from pathlib import Path
 import pytest
 import torch
 from safetensors import safe_open
+from safetensors.torch import save_file
 from torch.utils.data import DataLoader
 from transformers import AutoModelForCausalLM
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
+from datasets import Dataset
+from llmcompressor.modeling.kimi_k3 import KimiK3Config, KimiK3ForConditionalGeneration
+from llmcompressor.modifiers.gptq import GPTQModifier
 from llmcompressor.modifiers.quantization import QuantizationModifier
 from llmcompressor.streaming import KimiK3WeightMaterializer, streaming_oneshot
-from tools.create_tiny_kimi_k3 import create_tiny_checkpoint, kda_import_stubs
+from tools.create_tiny_kimi_k3 import (
+    _pack_mxfp4,
+    _tiny_config,
+    create_tiny_checkpoint,
+    kda_import_stubs,
+)
 
 MODULE_PATH = (
     Path(__file__).parents[3] / "examples" / "streaming_oneshot" / "kimi_k3_wNa8.py"
@@ -27,6 +37,156 @@ MODULE_SPEC.loader.exec_module(KIMI_K3_WNA8)
 def _load_output_tensor(output: Path, weight_map: dict[str, str], name: str):
     with safe_open(output / weight_map[name], framework="pt", device="cpu") as file:
         return file.get_tensor(name)
+
+
+@pytest.fixture(scope="module")
+def tiny_native_kimi_checkpoint(tmp_path_factory):
+    checkpoint = tmp_path_factory.mktemp("kimi-k3-native")
+    config_path = checkpoint / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "model_type": "kimi_k3",
+                "text_config": {
+                    "hidden_act": "situ",
+                    "activation_situ_beta": 1.0,
+                    "activation_situ_linear_beta": 1.0,
+                    "latent_moe_use_norm": True,
+                    "mla_use_nope": True,
+                },
+                "vision_config": {},
+            }
+        )
+    )
+    config_path.write_text(json.dumps(_tiny_config(checkpoint)))
+    config = KIMI_K3_WNA8._register_k3_model(checkpoint)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        model = KimiK3ForConditionalGeneration(config).eval().bfloat16()
+
+    raw_projection = {"gate_proj": "w1", "down_proj": "w2", "up_proj": "w3"}
+    tensors = {}
+    for name, tensor in model.state_dict().items():
+        if ".block_sparse_moe.experts." in name and name.endswith(".weight"):
+            parent, _, projection = name.removesuffix(".weight").rpartition(".")
+            prefix = f"{parent}.{raw_projection[projection]}"
+            packed, scale = _pack_mxfp4(tensor)
+            tensors[f"{prefix}.weight_packed"] = packed
+            tensors[f"{prefix}.weight_scale"] = scale
+        else:
+            tensors[name] = tensor.contiguous()
+    save_file(tensors, checkpoint / "model.safetensors")
+    (checkpoint / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(tensors, "model.safetensors")})
+    )
+    return checkpoint
+
+
+@pytest.mark.parametrize("gptq", [False, True], ids=["rtn", "gptq"])
+@pytest.mark.parametrize("parallel", [False, True], ids=["single", "ep"])
+def test_kimi_k3_wna8_cli_exports_native_expert_names(
+    tmp_path, monkeypatch, tiny_native_kimi_checkpoint, gptq, parallel
+):
+    class Processor:
+        def __call__(self, **kwargs):
+            return {
+                "input_ids": [[1, 3, 4, 2]],
+                "attention_mask": [[1, 1, 1, 1]],
+                "pixel_values": torch.linspace(-1, 1, 4 * 3 * 14 * 14)
+                .reshape(4, 3, 14, 14)
+                .tolist(),
+                "grid_thws": [[1, 2, 2]],
+            }
+
+        def save_pretrained(self, output):
+            assert (output / "FINALIZED").is_file()
+
+    checkpoint = tiny_native_kimi_checkpoint
+    output = tmp_path / "output"
+    argv = [
+        str(MODULE_PATH),
+        "--model-id",
+        str(checkpoint),
+        "--dataset-id",
+        "fixture",
+        "--output-dir",
+        str(output),
+        "--use-float32-scale-dtype",
+    ]
+    if gptq:
+        argv.append("--use-gptq-quantization")
+    if parallel:
+        argv.extend(
+            [
+                "--expert-parallel-devices",
+                "cpu:0",
+                "cpu:1",
+                "--expert-parallel-token-budget",
+                "64",
+            ]
+        )
+
+        def resolve_devices(devices, primary):
+            assert devices == ["cpu:0", "cpu:1"]
+            assert primary == torch.device("cpu:0")
+            return tuple(map(torch.device, devices))
+
+        monkeypatch.setattr(
+            "llmcompressor.streaming.pretrained.resolve_expert_parallel_devices",
+            resolve_devices,
+        )
+        monkeypatch.setattr(
+            "llmcompressor.streaming.pipeline.DeviceMemoryBudget.usable_bytes",
+            lambda self, device: 2**28,
+        )
+    else:
+        argv.extend(["--device", "cpu"])
+
+    monkeypatch.setitem(CONFIG_MAPPING._extra_content, "kimi_k3", KimiK3Config)
+    monkeypatch.setattr("sys.argv", argv)
+
+    def run_streaming(**kwargs):
+        modifier, = kwargs["recipe"]
+        assert type(modifier) is (GPTQModifier if gptq else QuantizationModifier)
+        return streaming_oneshot(**kwargs)
+
+    monkeypatch.setattr(KIMI_K3_WNA8, "streaming_oneshot", run_streaming)
+    monkeypatch.setattr(
+        KIMI_K3_WNA8.AutoProcessor,
+        "from_pretrained",
+        lambda *args, **kwargs: Processor(),
+    )
+    monkeypatch.setattr(
+        KIMI_K3_WNA8,
+        "load_calibration_datasets",
+        lambda *args: (Dataset.from_dict({"text": ["Calibration prompt"]}), []),
+    )
+    KIMI_K3_WNA8.main()
+
+    config = json.loads((output / "config.json").read_text())
+    groups = config["quantization_config"]["config_groups"]
+    assert groups["routed_experts_w4a8"]["targets"] == [
+        KIMI_K3_WNA8._EXPERT_TARGET_PATTERN
+    ]
+    weight_map = json.loads((output / "model.safetensors.index.json").read_text())[
+        "weight_map"
+    ]
+    _, experts = KIMI_K3_WNA8._expert_targets_from_index(
+        checkpoint, KimiK3Config.from_pretrained(checkpoint)
+    )
+    _, others = KIMI_K3_WNA8._other_targets_from_index(checkpoint, experts)
+    for name in experts | others:
+        weight_name = f"{name}.weight"
+        weight = _load_output_tensor(output, weight_map, weight_name)
+        scale = _load_output_tensor(output, weight_map, f"{name}.weight_scale")
+        assert weight.dtype == torch.int8
+        assert scale.dtype == torch.float32
+        if name in experts:
+            assert weight.shape == (16, 8)
+    if parallel:
+        expert_shards = {weight_map[f"{name}.weight"] for name in experts}
+        assert any("-r0-" in shard for shard in expert_shards)
+        assert any("-r1-" in shard for shard in expert_shards)
 
 
 @pytest.mark.integration

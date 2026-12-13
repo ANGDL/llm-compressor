@@ -7,9 +7,10 @@ as MXFP4 ``weight_packed`` + ``weight_scale`` and uses SITU activation.  The
 expert target set below is generated from the K3 safetensors index, so a layer
 is quantized to INT4 only when its native checkpoint contains a scale tensor.
 
-The recipe is deliberately fixed to QuantizationModifier (RTN) with the
-``imatrix_mse`` weight observer.  Activation and weight quantization are symmetric; weights are static
-per-channel and activations are dynamic per-token.  ``pack_to_int8=True`` is
+The default recipe uses RTN with the ``imatrix_mse`` weight observer.  Pass
+``--use-gptq-quantization`` to run GPTQ with the same observer and schemes.
+Activation and weight quantization are symmetric; weights are static per-channel
+and activations are dynamic per-token.  ``pack_to_int8=True`` is
 also fixed because K3's downstream compressed-tensors/vLLM loaders consume the
 packed INT4 layout.  Decoder residual projections, the model-level
 ``output_attn_res_proj``, and latent routed-expert projections remain in their
@@ -25,6 +26,12 @@ Example::
         --text-dataset-split train_sft \
         --use-float32-scale-dtype \
         --output-dir /path/to/models/K3-WNA8
+
+Add ``--expert-parallel-devices cuda:0 cuda:1`` to run routed experts across
+GPUs with either recipe. The first device owns the non-expert modules and must
+match ``--device`` when explicitly set. The per-owner token budget defaults to
+``auto``. GPTQ propagates updated-weight outputs by default, while RTN reuses
+calibration outputs. Pass ``--no-propagate-error`` to reuse outputs with GPTQ.
 
 If quantization completes but publication fails, repeat the same command with
 ``--finalize-only``. Existing target shards are fingerprint-checked and reused;
@@ -65,14 +72,12 @@ from llmcompressor.modeling.kimi_k3 import (
     KimiK3ForConditionalGeneration,
     patch_kimi_k3_transformers_compat,
 )
+from llmcompressor.modifiers.gptq import GPTQModifier
 from llmcompressor.modifiers.quantization import QuantizationModifier
 from llmcompressor.streaming import KimiK3WeightMaterializer, streaming_oneshot
 from llmcompressor.utils import ImatrixFallbackStats
 
-_EXPERT_TARGET_PATTERN = (
-    r"re:^language_model\.model\.layers\.[0-9]+"
-    r"\.block_sparse_moe\.experts\.[0-9]+\.w[123]$"
-)
+_EXPERT_TARGET_PATTERN = KimiK3WeightMaterializer.raw_expert_target
 _EXPERT_TARGET = re.compile(
     r"^language_model\.model\.layers\.(\d+)\.block_sparse_moe\.experts\."
     r"(\d+)\.(w[123])$"
@@ -97,7 +102,7 @@ _OTHER_LINEAR_SUFFIXES = (
     "down_proj",
 )
 _OTHER_LINEAR_RE = re.compile(
-    r"^language_model\.model\.(?:.*\.)?(?:"
+    r"^language_model\.model\.(?!.*\.block_sparse_moe\.experts\.)(?:.*\.)?(?:"
     + "|".join(map(re.escape, _OTHER_LINEAR_SUFFIXES))
     + r")$"
 )
@@ -115,6 +120,12 @@ def non_negative_int(value: str) -> int:
     if parsed < 0:
         raise argparse.ArgumentTypeError("value must be a non-negative integer")
     return parsed
+
+
+def _expert_parallel_token_budget(value: str) -> str | int:
+    if value == "auto":
+        return value
+    return positive_int(value)
 
 
 def _preprocess_multimodal_example(
@@ -265,14 +276,7 @@ def _other_targets_from_index(
     overlap = other & expert_targets
     if overlap:
         raise ValueError(f"Kimi K3 INT4/INT8 target overlap: {sorted(overlap)[:3]}")
-    return (
-        (
-            r"re:^language_model\.model\.(?:.*\.)?(?:"
-            + "|".join(map(re.escape, _OTHER_LINEAR_SUFFIXES))
-            + r")$"
-        ),
-        other,
-    )
+    return f"re:{_OTHER_LINEAR_RE.pattern}", other
 
 
 def _register_k3_model(model_id: Path):
@@ -360,6 +364,33 @@ def main() -> None:
     parser.add_argument("--batch-size", "--batch_size", type=positive_int, default=1)
     parser.add_argument("--output-dir", "--output_dir", type=Path, required=True)
     parser.add_argument("--work-dir", "--work_dir", type=Path, default=None)
+    parser.add_argument("--device", help="Execution device, e.g. cpu or cuda:0.")
+    parser.add_argument(
+        "--expert-parallel-devices",
+        nargs="+",
+        help="Expert owner devices, e.g. cuda:0 cuda:1. The first sets the "
+        "execution device and must match --device if specified.",
+    )
+    parser.add_argument(
+        "--expert-parallel-token-budget",
+        type=_expert_parallel_token_budget,
+        default="auto",
+        help="Positive per-owner routed token ceiling, or auto (default).",
+    )
+    parser.add_argument(
+        "--use-gptq-quantization",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Use GPTQ with the same WNA8 schemes and iMatrix weight observer.",
+    )
+    parser.add_argument(
+        "--propagate-error",
+        "--propagate_error",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run a second forward with updated GPTQ weights "
+        "(default: enabled for GPTQ). RTN always reuses calibration outputs.",
+    )
     parser.add_argument(
         "--finalize-only",
         action="store_true",
@@ -369,7 +400,7 @@ def main() -> None:
         "--moe-calibrate-all-experts",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Collect iMatrix statistics for every K3 routed expert.",
+        help="Calibrate every K3 routed expert on all tokens.",
     )
     parser.add_argument(
         "--use-float32-scale-dtype",
@@ -380,10 +411,16 @@ def main() -> None:
     args = parser.parse_args()
     if args.batch_size != 1:
         parser.error("Kimi K3 multimodal calibration requires --batch-size 1")
+    if args.expert_parallel_token_budget != "auto" and not args.expert_parallel_devices:
+        parser.error(
+            "--expert-parallel-token-budget requires --expert-parallel-devices"
+        )
+    if args.expert_parallel_devices and args.device is None:
+        args.device = args.expert_parallel_devices[0]
 
     model_id = args.model_id.expanduser().resolve()
     config = _register_k3_model(model_id)
-    expert_pattern, expert_targets = _expert_targets_from_index(model_id, config)
+    _, expert_targets = _expert_targets_from_index(model_id, config)
     other_pattern, other_targets = _other_targets_from_index(model_id, expert_targets)
 
     processor = AutoProcessor.from_pretrained(
@@ -423,12 +460,15 @@ def main() -> None:
     ]
     scale_dtype = torch.float32 if args.use_float32_scale_dtype else None
     config_groups = {
-        "routed_experts_w4a8": _int_scheme(4, [expert_pattern], scale_dtype),
+        "routed_experts_w4a8": _int_scheme(
+            4, [KimiK3WeightMaterializer.linearized_expert_target], scale_dtype
+        ),
         "other_linear_w8a8": _int_scheme(8, [other_pattern], scale_dtype),
     }
-    recipe = [
-        QuantizationModifier(config_groups=config_groups, ignore=ignores),
-    ]
+    modifier_class = (
+        GPTQModifier if args.use_gptq_quantization else QuantizationModifier
+    )
+    modifier = modifier_class(config_groups=config_groups, ignore=ignores)
 
     with ImatrixFallbackStats():
         result = streaming_oneshot(
@@ -437,16 +477,20 @@ def main() -> None:
             model_factory=KimiK3ForConditionalGeneration,
             dataset=calibration_dataloader,
             tokenizer=processor,
-            recipe=recipe,
+            recipe=[modifier],
             output_dir=args.output_dir,
             work_dir=args.work_dir,
             num_calibration_samples=args.num_calibration_samples,
             max_seq_length=args.max_sequence_length,
             batch_size=args.batch_size,
             shuffle_calibration_samples=False,
+            device=args.device,
+            expert_parallel_devices=args.expert_parallel_devices,
+            expert_parallel_token_budget=args.expert_parallel_token_budget,
+            propagate_error=args.propagate_error,
             moe_calibrate_all_experts=args.moe_calibrate_all_experts,
             materializer=KimiK3WeightMaterializer(
-                kda_num_heads=_kda_num_heads(config)
+                kda_num_heads=_kda_num_heads(config), linearized_expert_names=True
             ),
             # Keep adjacent boundaries in memory and publish final shards only.
             checkpoint_progress=False,

@@ -700,7 +700,7 @@ class LinearExperts2D(torch.nn.ModuleList):
                 expert_output = expert(hidden_states[expert_tokens])
             weighted_output = expert_output * expert_weights
             final_hidden_states = final_hidden_states.index_add_(
-                0, expert_tokens, weighted_output
+                0, expert_tokens, weighted_output.to(final_hidden_states.dtype)
             )
 
         if self.novices is not None:

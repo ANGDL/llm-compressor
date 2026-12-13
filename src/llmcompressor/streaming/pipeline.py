@@ -2257,6 +2257,19 @@ def _run_subgraph_streaming_pipeline(
                     else:
                         prepared = prefetched_prepared
                     weight_stack.callback(prepared.close)
+                    next_plan = None
+                    if expert_parallel is None and prefetcher is not None and has_next:
+                        next_indices = target_groups[group_index + 1]
+                        next_name = " + ".join(
+                            adapter.targets[index] for index in next_indices
+                        )
+                        next_label = _target_label(
+                            group_index + 1, target_count, next_name
+                        )
+                        with _stage_logger(
+                            adapter.model, f"{next_label} | plan weights", device
+                        ):
+                            next_plan = adapter.plan_group(next_indices)
                     with _stage_logger(
                         adapter.model,
                         f"{target_label} | load weights",
@@ -2286,21 +2299,12 @@ def _run_subgraph_streaming_pipeline(
                                 loaded, target_names, pack_to_int8=pack_to_int8
                             ),
                         )
-                    elif prefetcher is not None and has_next:
-                        next_indices = target_groups[group_index + 1]
-                        next_names = tuple(
-                            adapter.targets[index] for index in next_indices
-                        )
-                        next_name = " + ".join(next_names)
-                        next_label = _target_label(
-                            group_index + 1, target_count, next_name
-                        )
+                    elif next_plan is not None:
                         with _stage_logger(
                             adapter.model,
-                            f"{next_label} | plan weights",
+                            f"{next_label} | admit prefetch",
                             device,
                         ):
-                            next_plan = adapter.plan_group(next_indices)
                             next_required = adapter.weight_session.estimate_preparation(
                                 next_plan, dtype=target_dtype
                             )
