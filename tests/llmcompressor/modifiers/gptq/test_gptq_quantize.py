@@ -7,6 +7,7 @@ from compressed_tensors.quantization import (
 )
 
 from llmcompressor.modifiers.gptq import GPTQModifier
+from llmcompressor.modifiers.gptq import gptq_quantize as gptq_ops
 from llmcompressor.modifiers.gptq.gptq_quantize import quantize_weight
 from llmcompressor.modifiers.gptq.helpers import (
     apply_activation_ordering,
@@ -767,3 +768,64 @@ def test_compress_module_list_respects_streaming_batch_cap():
     )
 
     assert [len(batch) for batch in batches] == [2, 2, 2]
+
+
+@pytest.mark.parametrize("max_batch_size", [0, 2])
+def test_compress_module_list_retries_after_inplace_factorization_oom(
+    monkeypatch, max_batch_size
+):
+    quant_args = QuantizationArgs(num_bits=4, strategy="channel", symmetric=True)
+
+    def make_modifier(batch_size):
+        modifier = GPTQModifier(batched_quantization=batch_size, block_size=4)
+        modules = [_make_observed_linear(8, 4, quant_args, seed) for seed in range(8)]
+        for index, module in enumerate(modules):
+            module.weight_scale = torch.nn.Parameter(
+                torch.empty(4, 1), requires_grad=False
+            )
+            module.weight_zero_point = torch.nn.Parameter(
+                torch.empty(4, 1, dtype=quant_args.zp_dtype), requires_grad=False
+            )
+            modifier._module_names[module] = f"experts.{index}"
+            modifier._hessians[module] = 3 * _make_spd_hessian(8, "cpu", seed=index)
+            modifier._num_samples[module] = torch.tensor(3)
+        return modifier, modules
+
+    reference, expected = make_modifier(2)
+    reference.compress_module_list(expected)
+    modifier, modules = make_modifier(4)
+    stats = [modifier._hessians[module].clone() for module in modules]
+    source_weights = [module.weight.detach().clone() for module in modules]
+    attempted_sizes = []
+    original = gptq_ops.factorize_hessian
+
+    def factorize(weights, hessians, damping, fallback):
+        batch_size = weights.shape[0]
+        attempted_sizes.append(batch_size)
+        if batch_size > max_batch_size:
+            weights.zero_()
+            hessians.zero_()
+            fallback.fill_(True)
+            raise torch.OutOfMemoryError("injected during Hessian factorization")
+        return original(weights, hessians, damping, fallback)
+
+    monkeypatch.setattr(gptq_ops, "factorize_hessian", factorize)
+    if max_batch_size == 0:
+        with pytest.raises(torch.OutOfMemoryError, match="injected"):
+            modifier.compress_module_list(modules)
+        assert attempted_sizes == [4, 2, 1]
+        assert modifier._num_compressed_modules == 0
+        for module, hessian, weight in zip(modules, stats, source_weights):
+            torch.testing.assert_close(modifier._hessians[module], hessian)
+            torch.testing.assert_close(module.weight, weight)
+            assert modifier._num_samples[module].item() == 3
+        return
+
+    modifier.compress_module_list(modules)
+    assert attempted_sizes == [4, 2, 2, 2, 2]
+    assert modifier._num_compressed_modules == len(modules)
+    assert not modifier._hessians
+    assert not modifier._num_samples
+    assert not modifier._rtn_fallback_module_names
+    for module, reference_module in zip(modules, expected):
+        torch.testing.assert_close(module.state_dict(), reference_module.state_dict())
