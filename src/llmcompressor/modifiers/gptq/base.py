@@ -109,8 +109,7 @@ class GPTQModifier(Modifier, QuantizationMixin):
         batch whose stacked weights and Hessians fit in the reusable device
         memory after an allocator reserve. A positive integer sets a maximum
         batch size without consulting available memory. ``None`` disables
-        batching. An out-of-memory error during batch preparation or solving
-        reduces the batch size for the rest of the current compression call.
+        batching.
 
     :param config_groups: dictionary specifying quantization schemes to apply to target
         modules. Modules not matching a scheme target will NOT be quantized.
@@ -370,43 +369,24 @@ class GPTQModifier(Modifier, QuantizationMixin):
         *,
         batch_size_cap: int | None = None,
     ):
-        retry_cap = None
         for batch in iter_batches(
             module_list,
             self.batched_quantization,
             self.block_size,
             batch_size_cap=batch_size_cap,
         ):
+            quant_args = getattr_chain(batch[0], "quantization_scheme.weights")
             qparams_started = perf_counter()
             batch_qparams = [module.weight_observer.get_qparams() for module in batch]
             qparams_elapsed = perf_counter() - qparams_started
-            start = 0
-            while start < len(batch):
-                end = min(start + (retry_cap or len(batch)), len(batch))
-                modules = batch[start:end]
-                if self._compress_batch(
-                    modules, batch_qparams[start:end], qparams_elapsed
-                ):
-                    start = end
-                    qparams_elapsed = 0.0
-                else:
-                    retry_cap = len(modules) // 2
-                    logger.warning(
-                        f"GPTQ | out of memory on {get_execution_device(modules[0])} | "
-                        f"retrying {len(modules)} module(s) with batch cap {retry_cap}"
-                    )
+            names = [self._module_names[module] for module in batch]
+            logger.info(f"Quantizing {len(batch)} module(s): {names}")
 
-    def _compress_batch(self, batch, batch_qparams, qparams_elapsed: float) -> bool:
-        quant_args = getattr_chain(batch[0], "quantization_scheme.weights")
-        names = [self._module_names[module] for module in batch]
-        logger.info(f"Quantizing {len(batch)} module(s): {names}")
-
-        with (
-            torch.no_grad(),
-            disable_offloading(),
-            contextlib.ExitStack() as ctx_stack,
-        ):
-            try:
+            with (
+                torch.no_grad(),
+                disable_offloading(),
+                contextlib.ExitStack() as ctx_stack,
+            ):
                 prepare_started = perf_counter()
                 (
                     weights,
@@ -438,42 +418,39 @@ class GPTQModifier(Modifier, QuantizationMixin):
                     percdamp=self.dampening_frac,
                     consume_inputs=True,
                 )
-            except torch.OutOfMemoryError:
-                if len(batch) == 1:
-                    raise
-                return False
-
-            quantize_elapsed = perf_counter() - quantize_started
-            del weights, hessians
-            observer_stage = (
-                "imatrix"
-                if any(
-                    "IMatrix" in type(module.weight_observer).__name__
-                    for module in batch
+                quantize_elapsed = perf_counter() - quantize_started
+                observer_stage = (
+                    "imatrix"
+                    if any(
+                        "IMatrix" in type(module.weight_observer).__name__
+                        for module in batch
+                    )
+                    else "weight_qparams"
                 )
-                else "weight_qparams"
-            )
-            logger.info(
-                f"GPTQ | stage timing | modules={len(batch)} | "
-                f"observer_stage={observer_stage} | "
-                f"weight_qparams_s={qparams_elapsed:.2f} | "
-                f"prepare_s={prepare_elapsed:.2f} | "
-                f"gptq_quantize_s={quantize_elapsed:.2f}"
-            )
-            for index, comp_logger in enumerate(comp_loggers):
-                comp_logger.set_results(name="GPTQ", loss=losses[index].item())
-                if used_rtn_fallback[index].item():
-                    self._rtn_fallback_module_names.append(names[index])
+                logger.info(
+                    f"GPTQ | stage timing | modules={len(batch)} | "
+                    f"observer_stage={observer_stage} | "
+                    f"weight_qparams_s={qparams_elapsed:.2f} | "
+                    f"prepare_s={prepare_elapsed:.2f} | "
+                    f"gptq_quantize_s={quantize_elapsed:.2f}"
+                )
+                for index, comp_logger in enumerate(comp_loggers):
+                    comp_logger.set_results(name="GPTQ", loss=losses[index].item())
+                    if used_rtn_fallback[index].item():
+                        self._rtn_fallback_module_names.append(names[index])
 
-            ctx_stack.close()
-            update_batch_qparams(
-                batch, quantized, scales, zero_points, global_scales, quant_args
-            )
-            for module in batch:
-                self._hessians.pop(module)
-                self._num_samples.pop(module)
-            self._num_compressed_modules += len(batch)
-        return True
+                ctx_stack.close()
+                update_batch_qparams(
+                    batch,
+                    quantized,
+                    scales,
+                    zero_points,
+                    global_scales,
+                    quant_args,
+                )
+                self._num_compressed_modules += len(batch)
+                del weights, hessians, scales, zero_points, global_scales
+                del quantized, losses, used_rtn_fallback, batch_qparams
 
     def _reduce_hessian_to_target_rank(self, module_list, module_to_rank):
         rank = dist.get_rank()

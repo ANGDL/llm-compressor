@@ -1276,14 +1276,6 @@ updates from exposing a temporary token strategy to another module's weight
 observer.
 GPTQ keeps its own Hessian hooks and update implementation.
 
-If GPTQ runs out of memory while preparing or solving a multi-module batch,
-it halves the batch limit and retries the affected modules with their original
-Hessians, sample counts, and observer qparams. The smaller limit applies to
-subsequent batches in the same update call on that owner. This keeps the
-calibration samples and GPTQ recipe intact. If a single module still runs out
-of memory, the error is reported. The EP token budget controls token dispatch,
-while the GPTQ batch limit controls how many modules are solved together.
-
 After all modifiers finish `sequential_epoch_end`, the shared
 `end_layerwise_calibration()` releases the current group's calibration hooks and
 observers. Failure cleanup runs before restoring the working set to meta.

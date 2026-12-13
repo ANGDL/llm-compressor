@@ -122,18 +122,20 @@ def prepare_batch(
     torch.Tensor,
     torch.Tensor | None,
 ]:
-    """Build disposable stacked GPTQ inputs from per-module statistics.
+    """Build disposable stacked GPTQ inputs and consume per-module statistics.
 
-    Keep the original accumulators intact so a failed in-place solve can be
-    retried with smaller batches.
+    Removes each module's accumulated Hessian and sample count from the passed
+    dictionaries, normalizes its Hessian, and stacks it with weights and
+    observer qparams for a single call to ``quantize_weight``.
     """
     first_hessian = hessians_by_module[batch[0]]
     hessians = first_hessian.new_empty((len(batch), *first_hessian.shape))
     del first_hessian
     for index, module in enumerate(batch):
-        hessian = hessians_by_module[module]
-        num_samples = num_samples_by_module[module].to(device=hessian.device)
+        hessian = hessians_by_module.pop(module)
+        num_samples = num_samples_by_module.pop(module).to(device=hessian.device)
         torch.div(hessian, num_samples, out=hessians[index])
+        del hessian
 
     weights = torch.empty(
         (len(batch), *batch[0].weight.shape),
@@ -300,9 +302,8 @@ def quantization_batch_peak_bytes(
     """Estimate additional peak bytes while quantizing a resident batch.
 
     Existing module weights and Hessian accumulators are already reflected in
-    live memory. The Hessian stack is normalized into its destination and
-    reused by the solve while the accumulators are retained for retries.
-    Temporary buffers are counted by the phase where they are live.
+    live memory. The stack is normalized into its destination and reused by
+    the solve. Temporary buffers are counted by the phase where they are live.
     The device budget keeps headroom for allocator and backend-specific scratch.
     """
     out_features = module.weight.shape[0]
