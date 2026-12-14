@@ -12,6 +12,7 @@ from safetensors.torch import save_file
 from torch.utils.data import DataLoader
 from transformers import AutoModelForCausalLM
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+from transformers.utils import is_flash_attn_2_available
 
 from datasets import Dataset
 from llmcompressor.modeling.kimi_k3 import KimiK3Config, KimiK3ForConditionalGeneration
@@ -82,10 +83,8 @@ def tiny_native_kimi_checkpoint(tmp_path_factory):
     return checkpoint
 
 
-@pytest.mark.parametrize("gptq", [False, True], ids=["rtn", "gptq"])
-@pytest.mark.parametrize("parallel", [False, True], ids=["single", "ep"])
-def test_kimi_k3_wna8_cli_exports_native_expert_names(
-    tmp_path, monkeypatch, tiny_native_kimi_checkpoint, gptq, parallel
+def _run_kimi_k3_wna8_cli(
+    tmp_path, monkeypatch, checkpoint, *, gptq, parallel, device="cpu"
 ):
     class Processor:
         def __call__(self, **kwargs):
@@ -101,7 +100,6 @@ def test_kimi_k3_wna8_cli_exports_native_expert_names(
         def save_pretrained(self, output):
             assert (output / "FINALIZED").is_file()
 
-    checkpoint = tiny_native_kimi_checkpoint
     output = tmp_path / "output"
     argv = [
         str(MODULE_PATH),
@@ -116,15 +114,20 @@ def test_kimi_k3_wna8_cli_exports_native_expert_names(
     if gptq:
         argv.append("--use-gptq-quantization")
     if parallel:
+        device_type = torch.device(device).type
         argv.extend(
             [
                 "--expert-parallel-devices",
-                "cpu:0",
-                "cpu:1",
+                f"{device_type}:0",
+                f"{device_type}:1",
                 "--expert-parallel-token-budget",
                 "64",
             ]
         )
+    else:
+        argv.extend(["--device", device])
+
+    if parallel and device == "cpu":
 
         def resolve_devices(devices, primary):
             assert devices == ["cpu:0", "cpu:1"]
@@ -139,15 +142,16 @@ def test_kimi_k3_wna8_cli_exports_native_expert_names(
             "llmcompressor.streaming.pipeline.DeviceMemoryBudget.usable_bytes",
             lambda self, device: 2**28,
         )
-    else:
-        argv.extend(["--device", "cpu"])
 
     monkeypatch.setitem(CONFIG_MAPPING._extra_content, "kimi_k3", KimiK3Config)
     monkeypatch.setattr("sys.argv", argv)
 
     def run_streaming(**kwargs):
-        modifier, = kwargs["recipe"]
+        (modifier,) = kwargs["recipe"]
         assert type(modifier) is (GPTQModifier if gptq else QuantizationModifier)
+        expected_attention = "eager" if device == "cpu" else "flash_attention_2"
+        text_config = kwargs["model_config"].text_config
+        assert text_config._attn_implementation == expected_attention
         return streaming_oneshot(**kwargs)
 
     monkeypatch.setattr(KIMI_K3_WNA8, "streaming_oneshot", run_streaming)
@@ -187,6 +191,53 @@ def test_kimi_k3_wna8_cli_exports_native_expert_names(
         expert_shards = {weight_map[f"{name}.weight"] for name in experts}
         assert any("-r0-" in shard for shard in expert_shards)
         assert any("-r1-" in shard for shard in expert_shards)
+
+
+@pytest.mark.parametrize("gptq", [False, True], ids=["rtn", "gptq"])
+@pytest.mark.parametrize("parallel", [False, True], ids=["single", "ep"])
+def test_kimi_k3_wna8_cli_exports_native_expert_names(
+    tmp_path, monkeypatch, tiny_native_kimi_checkpoint, gptq, parallel
+):
+    _run_kimi_k3_wna8_cli(
+        tmp_path, monkeypatch, tiny_native_kimi_checkpoint, gptq=gptq, parallel=parallel
+    )
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_flash_attn_2_available()),
+    reason="requires CUDA and FlashAttention 2",
+)
+@pytest.mark.parametrize("parallel", [False, True], ids=["single", "ep"])
+def test_kimi_k3_cuda_streaming_traces_and_runs_text_fa2(
+    tmp_path, monkeypatch, tiny_native_kimi_checkpoint, parallel
+):
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+    from llmcompressor.modeling.kimi_k3.modeling_kimi_linear import KimiMLAAttention
+
+    if parallel and torch.cuda.device_count() < 2:
+        pytest.skip("requires two CUDA devices for expert parallelism")
+    flash_attention = ALL_ATTENTION_FUNCTIONS["flash_attention_2"]
+    masks = []
+
+    def checked_flash_attention(module, query, key, value, attention_mask, **kwargs):
+        assert isinstance(module, KimiMLAAttention)
+        assert attention_mask is None or attention_mask.ndim == 2
+        masks.append(attention_mask)
+        return flash_attention(module, query, key, value, attention_mask, **kwargs)
+
+    monkeypatch.setitem(
+        ALL_ATTENTION_FUNCTIONS, "flash_attention_2", checked_flash_attention
+    )
+    _run_kimi_k3_wna8_cli(
+        tmp_path,
+        monkeypatch,
+        tiny_native_kimi_checkpoint,
+        gptq=True,
+        parallel=parallel,
+        device="cuda:0",
+    )
+    assert masks
 
 
 @pytest.mark.integration

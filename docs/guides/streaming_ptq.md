@@ -1247,13 +1247,24 @@ updated-weight outputs by default. Pass `--no-propagate-error` to reuse calibrat
 outputs. RTN always reuses calibration outputs.
 
 The example requires a complete local Kimi K3 checkpoint and uses a multimodal
-calibration batch size of 1. When retrying publication with `--finalize-only`,
-reuse the same work directory, recipe, EP device order, token budget, and
-propagation policy.
+calibration batch size of 1. The default `--text-attention auto` selects
+FlashAttention 2 for text MLA on CUDA-compatible devices, including P800, before
+streaming traces the model. A working `flash-attn` installation is required; the
+example does not silently fall back to quadratic eager attention. Non-CUDA
+execution defaults to eager. Use `--text-attention eager` only for short inputs
+or compatibility testing. The vision tower's attention configuration and the
+text KDA layers are unchanged.
+
+When retrying publication with `--finalize-only`, reuse the same work directory,
+recipe, EP device order, token budget, propagation policy, and text attention
+backend. Start with a new work directory when switching backends; shards from
+an earlier run are not interchangeable.
 
 The tiny BF16 regression exercises single-device streaming and simulates two EP
-owners on CPU for RTN and GPTQ. Full-checkpoint CUDA execution, KDA kernels, and
-loading the quantized checkpoint in the target inference engine require separate
+owners on CPU for RTN and GPTQ. With FlashAttention 2 installed, the accelerator
+regression also checks text MLA tracing, execution, and GPTQ export on one CUDA
+device and on two EP devices. Full-checkpoint execution, KDA kernels, and loading
+the quantized checkpoint in the target inference engine require separate
 validation.
 
 ## Modifier lifecycle

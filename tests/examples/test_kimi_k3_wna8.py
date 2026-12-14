@@ -118,6 +118,56 @@ def test_kda_num_heads_comes_from_text_config():
     assert KIMI_K3_WNA8._kda_num_heads(config) == 96
 
 
+@pytest.mark.parametrize(
+    ("requested", "device", "available", "expected"),
+    [
+        ("auto", "cuda:0", True, "flash_attention_2"),
+        ("auto", "cuda:0", False, None),
+        ("auto", "cpu", True, "eager"),
+        ("eager", "cuda:0", False, "eager"),
+        ("flash_attention_2", "cpu", True, None),
+    ],
+)
+def test_text_attention_selection(monkeypatch, requested, device, available, expected):
+    monkeypatch.setattr(KIMI_K3_WNA8, "is_flash_attn_2_available", lambda: available)
+    if expected is None:
+        with pytest.raises(ValueError, match="--text-attention eager"):
+            KIMI_K3_WNA8._resolve_text_attention(requested, torch.device(device))
+    else:
+        assert (
+            KIMI_K3_WNA8._resolve_text_attention(requested, torch.device(device))
+            == expected
+        )
+
+
+def test_text_attention_is_set_before_model_construction(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {"text_config": {}, "vision_config": {"_attn_implementation": "eager"}}
+        ),
+        encoding="utf-8",
+    )
+    config = KIMI_K3_WNA8._register_k3_model(
+        tmp_path, text_attention="flash_attention_2"
+    )
+
+    def build_model(config):
+        assert config.text_config._attn_implementation == "flash_attention_2"
+        assert config.vision_config._attn_implementation == "eager"
+        config.text_config._attn_implementation = "eager"
+        return SimpleNamespace(
+            language_model=SimpleNamespace(
+                model=SimpleNamespace(config=config.text_config)
+            )
+        )
+
+    monkeypatch.setattr(KIMI_K3_WNA8, "KimiK3ForConditionalGeneration", build_model)
+    with pytest.raises(
+        RuntimeError, match="changed from 'flash_attention_2' to 'eager'"
+    ):
+        KIMI_K3_WNA8._build_k3_streaming_model(config)
+
+
 @pytest.mark.parametrize("scale_dtype", [None, torch.float32])
 def test_int_scheme_sets_only_weight_scale_dtype(scale_dtype):
     scheme = KIMI_K3_WNA8._int_scheme(4, ["Linear"], scale_dtype)
