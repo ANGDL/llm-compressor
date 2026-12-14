@@ -1247,18 +1247,38 @@ updated-weight outputs by default. Pass `--no-propagate-error` to reuse calibrat
 outputs. RTN always reuses calibration outputs.
 
 The example requires a complete local Kimi K3 checkpoint and uses a multimodal
-calibration batch size of 1. The default `--text-attention auto` selects
-FlashAttention 2 for text MLA on CUDA-compatible devices, including P800, before
-streaming traces the model. A working `flash-attn` installation is required; the
-example does not silently fall back to quadratic eager attention. Non-CUDA
-execution defaults to eager. Use `--text-attention eager` only for short inputs
-or compatibility testing. The vision tower's attention configuration and the
-text KDA layers are unchanged.
+calibration batch size of 1.
 
-When retrying publication with `--finalize-only`, reuse the same work directory,
-recipe, EP device order, token budget, propagation policy, and text attention
-backend. Start with a new work directory when switching backends; shards from
-an earlier run are not interchangeable.
+#### Text attention and long-sequence OOMs
+
+The Kimi K3.1 Pro checkpoint selected FlashAttention 2 for vision but left text
+attention unspecified. During model construction, Transformers tried SDPA for
+text and fell back to eager because the text model does not advertise SDPA
+support. In an EP4 GPTQ run, `eager_attention_forward` then tried to allocate
+8.49 GiB for FP32 softmax at `layers.39.self_attn`. The attention matrix grows
+quadratically with sequence length and lives on the first EP device. The
+per-owner EP token budget limits routed expert tokens, not this allocation.
+
+The example now sets `text_config._attn_implementation` before constructing the
+meta model, checks that the model kept the requested backend, and logs the
+result before FX tracing. This makes tracing and calibration use the same
+attention mask path and lets FlashAttention 2 avoid materializing the full
+attention matrix. The fix does not change the vision tower, text KDA layers,
+or the shared EP scheduler.
+
+The default `--text-attention auto` selects FlashAttention 2 on CUDA-compatible
+devices, including P800, and eager elsewhere. If FlashAttention 2 is selected
+but `flash-attn` is unavailable, the example fails rather than silently falling
+back to eager. Check for `Kimi K3 streaming text MLA attention: flash_attention_2`
+in the startup log. Use `--text-attention eager` only for short inputs or
+compatibility testing.
+
+The text backend is part of the work directory's run fingerprint. Use a new
+`--work-dir` when restarting a failed eager run with FlashAttention 2; do not
+reuse its shards. `--finalize-only` retries publication **after quantization
+completes**; it does not resume a failed calibration group. When retrying
+publication, keep the same work directory, recipe, EP device order, token
+budget, propagation policy, and text backend.
 
 The tiny BF16 regression exercises single-device streaming and simulates two EP
 owners on CPU for RTN and GPTQ. With FlashAttention 2 installed, the accelerator
