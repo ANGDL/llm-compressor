@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Mapping, Sequence
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    Executor,
+    Future,
+    ThreadPoolExecutor,
+    wait,
+)
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from math import prod
@@ -827,6 +833,12 @@ class ExpertParallelExecutor:
             device: ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"ep-{index}")
             for index, device in enumerate(plan.devices)
         }
+        self._prefetch_workers = {
+            rank: ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix=f"ep-prefetch-{rank}"
+            )
+            for rank in range(len(plan.devices))
+        }
         self._streams = {
             device: (
                 torch.cuda.Stream(device=device)
@@ -908,10 +920,22 @@ class ExpertParallelExecutor:
 
         return self.token_capacity.get(self.plan.devices[0])
 
+    @property
+    def owner_workers(self) -> Mapping[torch.device, Executor]:
+        """Session-owned compute workers shared by dispatch, windows and updates."""
+        return self._workers
+
+    @property
+    def prefetch_workers(self) -> Mapping[int, Executor]:
+        """Use a separate queue per rank so prefetch never waits on its consumer."""
+        return self._prefetch_workers
+
     def close(self) -> None:
-        self.synchronize()
-        for worker in self._workers.values():
-            worker.shutdown(wait=True, cancel_futures=True)
+        try:
+            self.synchronize()
+        finally:
+            for worker in (*self._workers.values(), *self._prefetch_workers.values()):
+                worker.shutdown(wait=True, cancel_futures=True)
 
     def synchronize(self) -> None:
         """Wait for queued owner streams before weights are unloaded or changed."""

@@ -792,6 +792,7 @@ def execute_expert_region(
     prepared_weights=None,
     on_combine_start=None,
     reuse_calibration_outputs=False,
+    ep_executor=None,
 ):
     """Calibrate and publish either calibration or post-update expert outputs."""
     planning_started = perf_counter()
@@ -1903,6 +1904,19 @@ def execute_expert_region(
             try:
                 completed_windows = AsyncResidentWindowScheduler(max_prefetch=1).run(
                     windows,
+                    owner_workers=(
+                        {
+                            rank: ep_executor.owner_workers[device]
+                            for rank, device in enumerate(parallel.devices)
+                        }
+                        if ep_executor is not None
+                        else None
+                    ),
+                    prefetch_workers=(
+                        ep_executor.prefetch_workers
+                        if ep_executor is not None
+                        else None
+                    ),
                     prefetch=prefetch,
                     compute=compute,
                     update=(

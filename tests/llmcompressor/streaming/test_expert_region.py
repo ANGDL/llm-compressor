@@ -1057,6 +1057,15 @@ def test_pipeline_uses_routed_windows_and_preserves_downstream_quantization(
         )
     with_upstream = grouped and not skip
     check_overlap = with_upstream and not defer_prefetch
+    update_threads = {}
+    if kind == "gptq":
+        original_update = GPTQStreamingMemoryAdapter.update_owner
+
+        def track_owner(self, owner, modules, **kwargs):
+            update_threads.setdefault(owner, []).append(current_thread())
+            return original_update(self, owner, modules, **kwargs)
+
+        monkeypatch.setattr(GPTQStreamingMemoryAdapter, "update_owner", track_owner)
     torch.manual_seed(29)
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
@@ -1252,6 +1261,11 @@ def test_pipeline_uses_routed_windows_and_preserves_downstream_quantization(
                 assert expert_prepare_threads[0].startswith("streaming-weight-prefetch")
                 assert len(list(output.glob("*-r*.safetensors"))) == len(devices)
     assert outputs[0].keys() == outputs[1].keys()
+    if kind == "gptq":
+        primary = update_threads[torch.device(devices[0])]
+        assert len(primary) >= 2
+        assert len(set(primary)) == 1
+        assert not primary[0].is_alive()
     for name in outputs[0]:
         torch.testing.assert_close(outputs[1][name], outputs[0][name], msg=name)
     assert bool(staged) == (hardware and memory_bytes == 5000 and kind == "gptq")

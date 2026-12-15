@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import Executor
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
@@ -12,6 +12,7 @@ import torch
 from torch import nn
 
 from .telemetry import EPPhaseLogger
+from .workers import run_owner_tasks
 
 __all__ = [
     "OwnerModuleGroup",
@@ -106,6 +107,7 @@ class OwnerUpdateScheduler:
         *,
         update: Callable[[torch.device, tuple[nn.Module, ...]], Any],
         telemetry: EPPhaseLogger | None = None,
+        owner_workers: Mapping[torch.device, Executor] | None = None,
     ) -> tuple[tuple[torch.device, Any], ...]:
         """Run all owner-local updates and wait only for this update boundary."""
 
@@ -114,27 +116,16 @@ class OwnerUpdateScheduler:
             return ()
         if len({group.owner for group in ordered}) != len(ordered):
             raise ValueError("owner update groups must have unique owners")
-        if len(ordered) == 1:
+        if len(ordered) == 1 and owner_workers is None:
             group = ordered[0]
             return ((group.owner, self._run_owner(group, update, telemetry)),)
 
-        results: dict[torch.device, Any] = {}
-        workers = self.max_workers or len(ordered)
-        futures: dict[Future[Any], OwnerModuleGroup] = {}
-        with ThreadPoolExecutor(
-            max_workers=min(workers, len(ordered)),
+        results = run_owner_tasks(
+            {group.owner: group for group in ordered},
+            lambda group: self._run_owner(group, update, telemetry),
+            workers=owner_workers,
             thread_name_prefix="ep-owner-update",
-        ) as executor:
-            for group in ordered:
-                future = executor.submit(self._run_owner, group, update, telemetry)
-                futures[future] = group
-            try:
-                for future in as_completed(futures):
-                    group = futures[future]
-                    results[group.owner] = future.result()
-            except BaseException:
-                for future in futures:
-                    future.cancel()
-                raise
+            max_workers=self.max_workers,
+        )
 
         return tuple((group.owner, results[group.owner]) for group in ordered)

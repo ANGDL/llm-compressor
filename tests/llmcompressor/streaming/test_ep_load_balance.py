@@ -15,8 +15,14 @@ from llmcompressor.streaming import (
     build_load_balanced_placement,
     plan_resident_windows,
 )
-from llmcompressor.streaming.parallel.expert import ExpertParallelPlan
-from llmcompressor.streaming.parallel.load_balance import plan_staging_bytes
+from llmcompressor.streaming.parallel.expert import (
+    ExpertParallelExecutor,
+    ExpertParallelPlan,
+)
+from llmcompressor.streaming.parallel.load_balance import (
+    ResidentWindow,
+    plan_staging_bytes,
+)
 from llmcompressor.streaming.parallel.modifier_update import (
     OwnerModuleGroup,
     OwnerUpdateScheduler,
@@ -370,6 +376,84 @@ class _TinyMoE(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self.experts = torch.nn.ModuleList([_TinyExpert() for _ in range(4)])
+
+
+def test_session_reuses_compute_workers_across_windows_and_owner_updates():
+    model = _TinyMoE()
+    targets = tuple(f"experts.{index}" for index in range(4))
+    plan = ExpertParallelPlan.from_model(model, targets, ("cpu:0", "cpu:1"))
+    groups = [OwnerModuleGroup(device, (model,)) for device in plan.devices]
+    windows = [
+        ResidentWindow(rank, 0, (targets[rank],), 1, 1, 1, 1, 1) for rank in range(2)
+    ]
+    barrier = threading.Barrier(2)
+    prefetch_threads = {}
+
+    def prefetch(window):
+        thread = threading.current_thread()
+        assert prefetch_threads.setdefault(window.owner_rank, thread) is thread
+        return thread
+
+    def compute(window, prefetch_thread):
+        assert threading.current_thread() is not prefetch_thread
+        barrier.wait(timeout=5)
+        return threading.current_thread()
+
+    with ExpertParallelExecutor(model, plan) as executor:
+        workers = executor.owner_workers
+        expected = {
+            device: worker.submit(threading.current_thread).result(timeout=5)
+            for device, worker in workers.items()
+        }
+        assert len(set(expected.values())) == 2
+        for subset in (groups, groups[1:], groups[::-1]):
+            updated = OwnerUpdateScheduler().run(
+                subset,
+                update=lambda owner, modules: threading.current_thread(),
+                owner_workers=workers,
+            )
+            assert updated == tuple(
+                (group.owner, expected[group.owner]) for group in subset
+            )
+            completed = AsyncResidentWindowScheduler().run(
+                windows[::-1],
+                prefetch=prefetch,
+                compute=compute,
+                prefetch_workers=executor.prefetch_workers,
+                owner_workers={
+                    rank: workers[device] for rank, device in enumerate(plan.devices)
+                },
+            )
+            assert [thread for window, thread in completed] == list(expected.values())
+            assert all(thread.is_alive() for thread in prefetch_threads.values())
+    assert not any(thread.is_alive() for thread in expected.values())
+    assert not any(thread.is_alive() for thread in prefetch_threads.values())
+
+
+def test_owner_failure_drains_running_peer_before_returning():
+    model = _TinyMoE()
+    targets = tuple(f"experts.{index}" for index in range(4))
+    plan = ExpertParallelPlan.from_model(model, targets, ("cpu:0", "cpu:1"))
+    groups = [OwnerModuleGroup(device, (model,)) for device in plan.devices]
+    started = threading.Barrier(2)
+    finished = threading.Event()
+
+    def fail(owner, modules):
+        started.wait(timeout=5)
+        if owner == plan.devices[0]:
+            raise RuntimeError("update failed")
+        finished.set()
+
+    with ExpertParallelExecutor(model, plan) as executor:
+        with pytest.raises(RuntimeError, match="update failed"):
+            OwnerUpdateScheduler().run(
+                groups, update=fail, owner_workers=executor.owner_workers
+            )
+        assert finished.is_set()
+        assert all(
+            worker.submit(lambda: True).result(timeout=5)
+            for worker in executor.owner_workers.values()
+        )
 
 
 def test_expert_parallel_plan_accepts_route_profile():

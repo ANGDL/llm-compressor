@@ -32,7 +32,7 @@ def test_scoped_gptq_compatibility_restores_instance_method_and_other_instances(
         with modifier_calibration_context([modifier]):
             assert "calibrate_module" in vars(modifier)
             assert "calibrate_module" not in vars(other)
-            assert "compress_module_list" in vars(modifier)
+            assert modifier.compress_module_list == original_compress
             assert "compress_module_list" not in vars(other)
             if fail:
                 raise RuntimeError("calibration failure")
@@ -53,17 +53,10 @@ def test_explicit_streaming_batch_setting_keeps_original_compression(setting):
         assert modifier.batched_quantization == setting
 
 
-@pytest.mark.parametrize("owner_local", [True, False])
-@pytest.mark.parametrize(
-    "inputs, outputs, expected",
-    [(3584, 3072, 41), (3072, 3584, 48), (24576, 32, 1)],
-)
-def test_streaming_bounds_each_auto_stack_before_prepare(
-    monkeypatch, owner_local, inputs, outputs, expected
-):
+def test_streaming_auto_batch_uses_live_memory_without_a_fixed_stack_limit(monkeypatch):
     modules = [
-        nn.Linear(inputs, outputs, bias=False, device="meta", dtype=torch.bfloat16)
-        for _module in range(160)
+        nn.Linear(3584, 3072, bias=False, device="meta", dtype=torch.bfloat16)
+        for _module in range(448)
     ]
     scheme = QuantizationScheme(
         targets=["Linear"], weights=QuantizationArgs(num_bits=4, strategy="channel")
@@ -76,7 +69,10 @@ def test_streaming_bounds_each_auto_stack_before_prepare(
     monkeypatch.setattr(
         gptq_adapter_module, "available_batch_bytes", lambda device: budget
     )
-    monkeypatch.setattr(gptq_helpers, "available_batch_bytes", lambda device: budget)
+    budgets = iter([budget, budget // 2])
+    monkeypatch.setattr(
+        gptq_helpers, "available_batch_bytes", lambda device: next(budgets, budget)
+    )
     monkeypatch.setattr(gptq_adapter_module, "observe", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         gptq_adapter_module, "update_qparams", lambda *args, **kwargs: None
@@ -91,19 +87,12 @@ def test_streaming_bounds_each_auto_stack_before_prepare(
 
     object.__setattr__(modifier, "compress_module_list", capture)
     with modifier_calibration_context([modifier]):
-        if owner_local:
-            get_modifier_memory_adapter(modifier).update_owner(
-                torch.device("meta"), modules
-            )
-        else:
-            modifier.compress_module_list(modules)
+        get_modifier_memory_adapter(modifier).update_owner(
+            torch.device("meta"), modules
+        )
     assert modifier.compress_module_list is capture
-    assert len(batches[0]) == expected
+    assert [len(batch) for batch in batches] == [160, 79, 160, 49]
     assert [module for batch in batches for module in batch] == modules
-    for batch in batches:
-        weight_bytes = len(batch) * inputs * outputs * torch.float32.itemsize
-        hessian_bytes = len(batch) * inputs**2 * torch.float32.itemsize
-        assert len(batch) == 1 or max(weight_bytes, hessian_bytes) <= 2 * 2**30
 
 
 @pytest.mark.parametrize("ndim", [2, 3])

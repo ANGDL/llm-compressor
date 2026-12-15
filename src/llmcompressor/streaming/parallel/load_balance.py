@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from math import ceil, isfinite
 from threading import Event
@@ -12,6 +13,7 @@ from typing import Any, TypeVar
 
 from ..artifacts import fingerprint_json
 from .placement import PlacementEntry, PlacementPlan
+from .workers import run_owner_tasks
 
 __all__ = [
     "AsyncResidentWindowScheduler",
@@ -506,6 +508,8 @@ class AsyncResidentWindowScheduler:
         update: Callable[[ResidentWindow, T, U], Any] | None = None,
         release: Callable[[ResidentWindow, T, U], Any] | None = None,
         discard: Callable[[T], Any] | None = None,
+        owner_workers: Mapping[int, Executor] | None = None,
+        prefetch_workers: Mapping[int, Executor] | None = None,
     ) -> tuple[tuple[ResidentWindow, U], ...]:
         """Run one bounded pipeline per owner and return results in plan order."""
 
@@ -523,10 +527,16 @@ class AsyncResidentWindowScheduler:
 
         def run_owner(owner_windows: list[ResidentWindow]):
             owner_results = []
-            with ThreadPoolExecutor(
-                max_workers=max(1, self.max_prefetch),
-                thread_name_prefix=f"ep-prefetch-{owner_windows[0].owner_rank}",
-            ) as owner_prefetch:
+            rank = owner_windows[0].owner_rank
+            prefetch_context = (
+                nullcontext(prefetch_workers[rank])
+                if prefetch_workers is not None
+                else ThreadPoolExecutor(
+                    max_workers=max(1, self.max_prefetch),
+                    thread_name_prefix=f"ep-prefetch-{rank}",
+                )
+            )
+            with prefetch_context as owner_prefetch:
                 prefetched: Future[T] | None = None
                 try:
                     for index, window in enumerate(owner_windows):
@@ -567,21 +577,14 @@ class AsyncResidentWindowScheduler:
                                     discard(state)
             return owner_results
 
-        with ThreadPoolExecutor(
-            max_workers=len(by_owner),
+        completed = run_owner_tasks(
+            by_owner,
+            run_owner,
+            workers=owner_workers,
             thread_name_prefix="ep-window",
-        ) as owner_workers:
-            futures = [
-                owner_workers.submit(run_owner, owner_windows)
-                for owner_windows in by_owner.values()
-            ]
-            try:
-                for future in futures:
-                    results.extend(future.result())
-            except BaseException:
-                for future in futures:
-                    future.cancel()
-                raise
+        )
+        for owner_results in completed.values():
+            results.extend(owner_results)
         return tuple(
             sorted(results, key=lambda item: (item[0].owner_rank, item[0].window_index))
         )

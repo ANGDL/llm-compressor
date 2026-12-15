@@ -747,6 +747,7 @@ def _modifier_update(
     telemetry: EPPhaseLogger | None = None,
     *,
     modifiers: Sequence[Any],
+    ep_executor: ExpertParallelExecutor | None = None,
 ) -> str:
     with ExitStack() as stack:
         for adapter in adapters:
@@ -763,6 +764,7 @@ def _modifier_update(
                 owner_groups,
                 update=owner_update_adapter.update_owner,
                 telemetry=telemetry,
+                owner_workers=ep_executor.owner_workers if ep_executor else None,
             )
             finalize = getattr(owner_update_adapter, "finalize_owner_update", None)
             if callable(finalize):
@@ -1831,6 +1833,7 @@ def _run_subgraph_streaming_pipeline(
                             region_stack.callback(prepared_weights.close)
                         window_plan = execute_expert_region(
                             graph=region_graph,
+                            ep_executor=ep_executor,
                             profile=route_profile,
                             adapter=adapter,
                             parallel=expert_parallel,
@@ -2567,6 +2570,7 @@ def _run_subgraph_streaming_pipeline(
                                 quantizers,
                                 runtime_adapters,
                                 owner_groups=owner_update_groups,
+                                ep_executor=ep_executor,
                                 telemetry=ep_metrics,
                                 modifiers=modifiers,
                             )
