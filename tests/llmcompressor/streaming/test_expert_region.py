@@ -814,7 +814,8 @@ def test_region_matches_serial_quantization_statistics_weights_and_propagation(
         original_update = memory_adapter.update_owner
         update_groups = []
 
-        def update(owner, modules):
+        def update(owner, modules, *, available_bytes):
+            assert 0 < available_bytes < memory_bytes
             update_groups.append((owner, tuple(modules)))
             owner_names = {module: name for name, module in model.named_modules()}
             if isinstance(modifier, GPTQModifier):
@@ -832,7 +833,7 @@ def test_region_matches_serial_quantization_statistics_weights_and_propagation(
                             observer._imatrix_sum.clone(),
                             observer._imatrix_count.clone(),
                         )
-            return original_update(owner, modules)
+            return original_update(owner, modules, available_bytes=available_bytes)
 
         memory_adapter.update_owner = update
 

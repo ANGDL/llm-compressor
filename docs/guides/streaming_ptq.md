@@ -733,6 +733,16 @@ Progress checkpoints and static activation schemes retain traced target groups.
 Recipes with additional transforms or training modifiers retain the sequential
 update callback so every modifier runs in recipe order.
 
+With `GPTQModifier(batched_quantization="auto")`, streaming limits each FP32
+weight stack and Hessian stack to 2 GiB before preparing a batch. A single
+larger matrix is still processed alone. This limits individual allocations
+even when the device reports ample aggregate free and cached memory; it is
+not a bound on total memory or a guarantee against OOM. Routed EP updates
+also use the smaller of the live GPTQ budget and the owner's planned capacity
+after resident state and any device prefetch. The EP token budget controls
+dispatch, not the number of matrices in a GPTQ batch. Explicit integer GPTQ
+batch sizes and `None` keep their original semantics, as does non-streaming GPTQ.
+
 `propagate_error` controls the outputs passed to the next target for a
 pretrained recipe containing one `QuantizationModifier` or `GPTQModifier`,
 using the same option name as sequential `oneshot`:

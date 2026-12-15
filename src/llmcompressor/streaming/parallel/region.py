@@ -1678,7 +1678,14 @@ def execute_expert_region(
                     f"window={window.window_index} | start"
                 )
                 if phase == "update":
-                    modifier_adapter.update_owner(device, modules)
+                    update_bytes = (
+                        memory[window.owner_rank].usable_bytes - window.resident_bytes
+                    )
+                    if buffered:
+                        update_bytes -= staging_bytes[window.owner_rank]
+                    modifier_adapter.update_owner(
+                        device, modules, available_bytes=max(0, update_bytes)
+                    )
                     after_update = getattr(modifier_adapter, "after_update", None)
                     if callable(after_update):
                         after_update(modules)

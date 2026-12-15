@@ -1,13 +1,14 @@
 """GPTQ resource and coalesced-call compatibility owned by streaming."""
 
 from collections.abc import Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from functools import wraps
 from time import perf_counter
 
 import torch
 from compressed_tensors.offload.dist_utils import is_source_process as is_src
+from compressed_tensors.utils import get_execution_device
 from loguru import logger
 
 from llmcompressor.modifiers.gptq import GPTQModifier
@@ -28,6 +29,47 @@ from llmcompressor.observers import ACTIVATION_OBS
 from .calibration import calibration_sample_count
 from .numerics import native_gptq_factorization
 from .quantization_adapter import QuantizationWindowAdapter
+
+_MAX_AUTO_STACK_BYTES = 2 * 2**30
+
+
+def _auto_batch_cap(modules, block_size, device, available_bytes=None):
+    """Bound both FP32 stacks before GPTQ consumes any per-module statistics."""
+    live_bytes = available_batch_bytes(device)
+    if live_bytes is not None:
+        available_bytes = (
+            live_bytes if available_bytes is None else min(live_bytes, available_bytes)
+        )
+    predicted = predict_batch_size(modules, "auto", block_size, available_bytes)
+    weight_bytes = (
+        max(module.weight.numel() for module in modules) * GPTQ_PRECISION.itemsize
+    )
+    columns = max(module.weight.shape[1] for module in modules)
+    hessian_bytes = columns**2 * GPTQ_PRECISION.itemsize
+    stack_limit = max(1, _MAX_AUTO_STACK_BYTES // max(weight_bytes, hessian_bytes, 1))
+    cap = min(predicted, stack_limit)
+    logger.info(
+        f"GPTQ | auto batch | device={device} | predicted={predicted} | "
+        f"batch_cap={cap} | budget_bytes={available_bytes} | "
+        f"weight_stack_max_gib={weight_bytes * cap / 2**30:.3f} | "
+        f"hessian_stack_max_gib={hessian_bytes * cap / 2**30:.3f}"
+    )
+    return cap, available_bytes
+
+
+@contextmanager
+def _override_method(modifier, name, method):
+    """Restore the original instance or class method when streaming exits."""
+    had_override = name in vars(modifier)
+    previous = vars(modifier).get(name)
+    object.__setattr__(modifier, name, method)
+    try:
+        yield
+    finally:
+        if had_override:
+            object.__setattr__(modifier, name, previous)
+        else:
+            object.__delattr__(modifier, name)
 
 
 @dataclass
@@ -117,18 +159,9 @@ class GPTQStreamingMemoryAdapter(QuantizationWindowAdapter):
         qparams = perf_counter()
         batch_size_cap = None
         if self.modifier.batched_quantization == "auto":
-            device_batch_bytes = (
-                available_batch_bytes(owner)
-                if available_bytes is None
-                else available_bytes
+            batch_size_cap, available_bytes = _auto_batch_cap(
+                modules, self.modifier.block_size, owner, available_bytes
             )
-            batch_size_cap = predict_batch_size(
-                list(modules),
-                self.modifier.batched_quantization,
-                self.modifier.block_size,
-                device_batch_bytes,
-            )
-            available_bytes = device_batch_bytes
         predicted = perf_counter()
         self.modifier.compress_module_list(
             modules,
@@ -194,11 +227,10 @@ class GPTQStreamingMemoryAdapter(QuantizationWindowAdapter):
 
     @contextmanager
     def calibration_context(self):
-        """Preserve original call counts while retaining GPTQ's original hook."""
+        """Scope sample counts and serial auto batching to this streaming session."""
         modifier = self.modifier
         original = modifier.calibrate_module
-        had_override = "calibrate_module" in vars(modifier)
-        previous_override = vars(modifier).get("calibrate_module")
+        original_compress = modifier.compress_module_list
 
         @wraps(original)
         def calibrate(module, args, output):
@@ -209,12 +241,23 @@ class GPTQStreamingMemoryAdapter(QuantizationWindowAdapter):
                 modifier._num_samples[module].add_(expected - observed)
             return result
 
-        object.__setattr__(modifier, "calibrate_module", calibrate)
-        try:
-            with native_gptq_factorization():
-                yield
-        finally:
-            if had_override:
-                object.__setattr__(modifier, "calibrate_module", previous_override)
-            else:
-                object.__delattr__(modifier, "calibrate_module")
+        @wraps(original_compress)
+        def compress(module_list, *, batch_size_cap=None):
+            if batch_size_cap is None and len(module_list) > 1:
+                batch_size_cap, _ = _auto_batch_cap(
+                    module_list,
+                    modifier.block_size,
+                    get_execution_device(module_list[0]),
+                )
+            return original_compress(module_list, batch_size_cap=batch_size_cap)
+
+        with ExitStack() as stack:
+            stack.enter_context(
+                _override_method(modifier, "calibrate_module", calibrate)
+            )
+            if modifier.batched_quantization == "auto":
+                stack.enter_context(
+                    _override_method(modifier, "compress_module_list", compress)
+                )
+            stack.enter_context(native_gptq_factorization())
+            yield
