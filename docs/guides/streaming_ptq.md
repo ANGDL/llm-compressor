@@ -109,6 +109,11 @@ The design deliberately separates four concerns:
 | Activation boundaries | `BoundaryActivationStore` | Owns complete normal-mode boundaries on CPU and serves one batch at a time |
 | Output persistence | Direct or recovery writer | Owns independent CPU snapshots |
 
+In-memory boundary deduplication narrows candidates by dtype, shape, and sampled
+values before checking full tensor equality. This reduces comparison work when
+an expert-parallel boundary contains many same-shaped routing and activation
+tensors. Equal outputs can reuse carried CPU snapshots directly.
+
 The subgraph working set includes checkpoint-backed modules called directly and
 modules obtained through FX `get_attr` nodes and passed to another module (for
 example, an embedding passed to an MTP layer). These dependencies are loaded for

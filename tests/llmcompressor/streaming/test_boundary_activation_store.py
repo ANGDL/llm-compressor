@@ -204,6 +204,34 @@ def test_commit_propagated_batch_consumes_only_matching_input(store):
     assert store.contains(1, 0)
 
 
+def test_dedup_checks_only_matching_samples_and_preserves_exact_equality(monkeypatch):
+    store = InMemoryBoundaryActivationStore(deduplicate_tensors=True)
+    store.put(0, 0, {"carry": torch.tensor([0.0, 1.0, 0.0])})
+    distinct = {str(index): torch.full((3,), float(index)) for index in range(1, 65)}
+    outputs = {
+        **distinct,
+        "equal": torch.tensor([-0.0, 1.0, 0.0]),
+        "collision": torch.tensor([0.0, 2.0, 0.0]),
+    }
+    original_equal = torch.equal
+    comparisons = []
+
+    def record_equal(left, right):
+        comparisons.append((left, right))
+        return original_equal(left, right)
+
+    monkeypatch.setattr(torch, "equal", record_equal)
+    store.commit_propagated_batch(0, 1, 0, outputs, consumed_names=set())
+
+    value = store.read_for_routing(1, 0, {*outputs, "carry"})
+    assert len(comparisons) == 2
+    assert value["equal"] is value["carry"]
+    assert value["collision"] is not value["carry"]
+    assert original_equal(value["collision"], outputs["collision"])
+    outputs["collision"].zero_()
+    assert value["collision"].tolist() == [0.0, 2.0, 0.0]
+
+
 def test_failed_propagated_snapshot_retains_input_batch(store, monkeypatch):
     store.put(0, 0, {"hidden_states": torch.tensor([0])})
 

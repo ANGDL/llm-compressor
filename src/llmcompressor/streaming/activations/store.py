@@ -21,6 +21,20 @@ if TYPE_CHECKING:
     )
 
 _PRIMITIVE_TYPES = (type(None), bool, int, float, str, bytes, torch.dtype)
+_SAMPLED_DTYPES = {
+    torch.bool,
+    torch.uint8,
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+    torch.float64,
+    torch.complex64,
+    torch.complex128,
+}
 _KV_CACHE_NAMES = {
     "cache",
     "key_cache",
@@ -38,6 +52,23 @@ def _check_index(value: int, name: str) -> None:
 
 def _contains_kv_cache_name(name: object) -> bool:
     return isinstance(name, str) and name.lower() in _KV_CACHE_NAMES
+
+
+def _content_key(tensor: torch.Tensor) -> tuple:
+    """Narrow candidates before checking full tensor equality."""
+
+    signature = (tensor.dtype, tuple(tensor.shape))
+    if (
+        tensor.layout != torch.strided
+        or tensor.dtype not in _SAMPLED_DTYPES
+        or not tensor.numel()
+    ):
+        return signature
+    return (
+        *signature,
+        tensor[(0,) * tensor.ndim].item(),
+        tensor[(-1,) * tensor.ndim].item(),
+    )
 
 
 def _snapshot(
@@ -63,15 +94,16 @@ def _snapshot(
                 return reused
         detached = value.detach()
         snapshot = detached.to(device=device)
-        if snapshot.device == detached.device:
-            snapshot = snapshot.clone()
         if content_candidates is not None:
-            signature = (snapshot.dtype, tuple(snapshot.shape))
-            for candidate in content_candidates.get(signature, ()):
+            key = _content_key(snapshot)
+            for candidate in content_candidates.get(key, ()):
                 if torch.equal(snapshot, candidate):
                     memo[identity] = candidate
                     return candidate
-            content_candidates.setdefault(signature, []).append(snapshot)
+        if snapshot.device == detached.device:
+            snapshot = snapshot.clone()
+        if content_candidates is not None:
+            content_candidates.setdefault(key, []).append(snapshot)
         memo[identity] = snapshot
         return snapshot
     if isinstance(value, _PRIMITIVE_TYPES):
@@ -384,8 +416,7 @@ class InMemoryBoundaryActivationStore(BoundaryActivationStore):
                 for tensor in _tensors(carried):
                     if id(tensor) not in seen:
                         seen.add(id(tensor))
-                        signature = (tensor.dtype, tuple(tensor.shape))
-                        candidates.setdefault(signature, []).append(tensor)
+                        candidates.setdefault(_content_key(tensor), []).append(tensor)
             snapshot = _snapshot(
                 value,
                 self.storage_device,
