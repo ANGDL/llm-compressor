@@ -4,6 +4,7 @@ import shutil
 from pathlib import Path
 
 import torch
+from compressed_tensors.quantization import preset_name_to_scheme
 from datasets import Dataset, load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -42,6 +43,11 @@ parser.add_argument("--dataset-id", default="HuggingFaceH4/ultrachat_200k")
 parser.add_argument("--dataset-split", default="train_sft")
 parser.add_argument("--num-calibration-samples", type=int, default=128)
 parser.add_argument("--max-sequence-length", type=int, default=3072)
+parser.add_argument(
+    "--use-float32-scale-dtype",
+    action="store_true",
+    help="Store weight quantization scales as float32 for native-kernel compatibility.",
+)
 args = parser.parse_args()
 if args.num_calibration_samples < 1 or args.max_sequence_length < 1:
     parser.error("calibration samples and sequence length must be positive")
@@ -121,6 +127,10 @@ mapping = [
     ),
 ]
 
+scheme = preset_name_to_scheme("W8A8", ["Linear"])
+if args.use_float32_scale_dtype:
+    scheme.weights.scale_dtype = torch.float32
+
 recipe = [
     AutoSmoothModifier(
         activation_scale_type="max",
@@ -128,8 +138,7 @@ recipe = [
         mappings=mapping,
     ),
     GPTQModifier(
-        targets="Linear",
-        scheme="W8A8",
+        config_groups={"group_0": scheme},
         ignore=["re:.*lm_head", "re:.*mlp.gate$"],
         actorder=None,
         batched_quantization=1,
