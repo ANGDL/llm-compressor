@@ -5,7 +5,7 @@ from weakref import ref
 import pytest
 import torch
 
-from llmcompressor.streaming.activations import _copy as copies
+from llmcompressor.streaming import _copy as copies
 from llmcompressor.streaming.activations.transfer import transfer_tree_to_cpu
 
 
@@ -22,6 +22,8 @@ def install_rejection(monkeypatch, status=999, chunk_bytes=16, chunk_failure=Non
     state = copies._CudaErrorState(get_error, lambda _status: b"test error")
 
     def copy(target, source, non_blocking=False):
+        if not non_blocking and target.device.type == source.device.type == "cpu":
+            return original_copy(target, source)
         calls.append((source.nbytes, non_blocking, source.untyped_storage().data_ptr()))
         if len(calls) == 1:
             pending["status"] = status
@@ -32,7 +34,7 @@ def install_rejection(monkeypatch, status=999, chunk_bytes=16, chunk_failure=Non
         return original_copy(target, source, non_blocking=non_blocking)
 
     monkeypatch.setattr(copies, "_xpu_error_state", lambda: state)
-    monkeypatch.setattr(copies, "_D2H_RETRY_CHUNK_BYTES", chunk_bytes)
+    monkeypatch.setattr(copies, "_RETRY_CHUNK_BYTES", chunk_bytes)
     monkeypatch.setattr(torch.Tensor, "copy_", copy)
     return calls, pending
 
@@ -40,7 +42,7 @@ def install_rejection(monkeypatch, status=999, chunk_bytes=16, chunk_failure=Non
 def test_non_xpu_copy_does_not_load_runtime_or_split_large_values(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda.memory, "get_allocator_backend", lambda: "native")
-    monkeypatch.setattr(copies, "_D2H_RETRY_CHUNK_BYTES", 4)
+    monkeypatch.setattr(copies, "_RETRY_CHUNK_BYTES", 4)
     calls = []
     original_copy = torch.Tensor.copy_
 
@@ -96,7 +98,7 @@ def test_successful_xpu_copy_is_not_split(monkeypatch):
         return original_copy(target, source, non_blocking=non_blocking)
 
     monkeypatch.setattr(copies, "_xpu_error_state", lambda: state)
-    monkeypatch.setattr(copies, "_D2H_RETRY_CHUNK_BYTES", 16)
+    monkeypatch.setattr(copies, "_RETRY_CHUNK_BYTES", 16)
     monkeypatch.setattr(torch.Tensor, "copy_", record_copy)
     source = torch.arange(15, dtype=torch.float32)
     target = torch.empty_like(source)
@@ -106,12 +108,15 @@ def test_successful_xpu_copy_is_not_split(monkeypatch):
 
 
 @pytest.mark.parametrize("status", [1, 999])
-def test_silent_submission_failure_retries_async_chunks_and_tail(monkeypatch, status):
+@pytest.mark.parametrize("copy", [copies.copy_async_d2h, copies.copy_async_h2d])
+def test_silent_submission_failure_retries_async_chunks_and_tail(
+    monkeypatch, status, copy
+):
     source = torch.arange(15, dtype=torch.float32)
     target = torch.zeros_like(source)
     calls, pending = install_rejection(monkeypatch, status=status)
 
-    copies.copy_async_d2h(target, source)
+    copy(target, source)
 
     torch.testing.assert_close(target, source)
     assert [size for size, _flag, _pointer in calls] == [60, 16, 16, 16, 12]
@@ -139,12 +144,13 @@ def test_chunk_retry_preserves_views_without_materializing_source(monkeypatch, v
     )
 
 
-def test_pending_cuda_error_is_not_hidden_or_retried(monkeypatch):
+@pytest.mark.parametrize("copy", [copies.copy_async_d2h, copies.copy_async_h2d])
+def test_pending_cuda_error_is_not_hidden_or_retried(monkeypatch, copy):
     calls, pending = install_rejection(monkeypatch)
     pending["status"] = 999
 
-    with pytest.raises(copies._D2HCopyError, match="pending before"):
-        copies.copy_async_d2h(torch.empty(15), torch.ones(15))
+    with pytest.raises(copies._AsyncCopyError, match="pending before"):
+        copy(torch.empty(15), torch.ones(15))
 
     assert calls == []
 
@@ -153,7 +159,7 @@ def test_pending_cuda_error_is_not_hidden_or_retried(monkeypatch):
 def test_unrelated_submission_errors_are_not_retried(monkeypatch, status):
     calls, _pending = install_rejection(monkeypatch, status=status)
 
-    with pytest.raises(copies._D2HCopyError) as raised:
+    with pytest.raises(copies._AsyncCopyError) as raised:
         copies.copy_async_d2h(torch.zeros(15), torch.ones(15))
 
     assert raised.value.status == status
@@ -163,7 +169,7 @@ def test_unrelated_submission_errors_are_not_retried(monkeypatch, status):
 def test_failed_small_copy_is_not_recursively_retried(monkeypatch):
     calls, _pending = install_rejection(monkeypatch)
 
-    with pytest.raises(copies._D2HCopyError):
+    with pytest.raises(copies._AsyncCopyError):
         copies.copy_async_d2h(torch.zeros(4), torch.ones(4))
 
     assert len(calls) == 1
@@ -172,7 +178,7 @@ def test_failed_small_copy_is_not_recursively_retried(monkeypatch):
 def test_failed_retry_propagates_with_original_submission_error(monkeypatch):
     calls, _pending = install_rejection(monkeypatch, chunk_failure=1)
 
-    with pytest.raises(copies._D2HCopyError) as raised:
+    with pytest.raises(copies._AsyncCopyError) as raised:
         copies.copy_async_d2h(torch.zeros(15), torch.ones(15))
 
     assert raised.value.status == 1
@@ -203,7 +209,7 @@ def test_mismatched_tensor_contract_does_not_retry(monkeypatch, mismatch):
         torch.zeros(14) if mismatch == "shape" else torch.zeros(15, dtype=torch.int64)
     )
 
-    with pytest.raises(copies._D2HCopyError):
+    with pytest.raises(copies._AsyncCopyError):
         copies.copy_async_d2h(target, source)
     assert len(calls) == 1
 
@@ -234,12 +240,15 @@ class CopyTensor:
         return self
 
 
-@pytest.mark.parametrize("error_flag", [0, 999])
+@pytest.mark.parametrize("status", [1, 999])
+@pytest.mark.parametrize("set_error_flag", [False, True])
+@pytest.mark.parametrize("kind", [1, 2])
 def test_native_return_code_triggers_retry_even_without_error_flag(
-    monkeypatch, error_flag
+    monkeypatch, status, set_error_flag, kind
 ):
-    source = CopyTensor(torch.arange(15, dtype=torch.float32), True)
-    target = CopyTensor(torch.zeros(15), False)
+    # Weight staging can start at a nonzero offset in a larger pinned buffer.
+    source = CopyTensor(torch.arange(19, dtype=torch.float32)[4:], kind == 2)
+    target = CopyTensor(torch.zeros(15), kind == 1)
     pending = {"status": 0}
     calls = []
 
@@ -251,8 +260,8 @@ def test_native_return_code_triggers_retry_even_without_error_flag(
     def memcpy(target_pointer, source_pointer, size, kind, stream):
         calls.append((size, kind, stream))
         if len(calls) == 1:
-            pending["status"] = error_flag
-            return 999
+            pending["status"] = status if set_error_flag else 0
+            return status
         ctypes.memmove(target_pointer, source_pointer, size)
         return 0
 
@@ -260,21 +269,18 @@ def test_native_return_code_triggers_retry_even_without_error_flag(
         get_error, lambda _status: b"test error", memcpy=memcpy
     )
     monkeypatch.setattr(copies, "_xpu_error_state", lambda: state)
-    monkeypatch.setattr(copies, "_D2H_RETRY_CHUNK_BYTES", 16)
+    monkeypatch.setattr(copies, "_RETRY_CHUNK_BYTES", 16)
     monkeypatch.setattr(
         torch.cuda, "current_stream", lambda: SimpleNamespace(cuda_stream=123)
     )
 
-    copies.copy_async_d2h(target, source)
-
+    copy = copies.copy_async_h2d if kind == 1 else copies.copy_async_d2h
+    copy(target, source)
     torch.testing.assert_close(target.tensor, source.tensor)
-    assert calls == [
-        (60, 2, 123),
-        (16, 2, 123),
-        (16, 2, 123),
-        (16, 2, 123),
-        (12, 2, 123),
-    ]
+    assert calls == [(size, kind, 123) for size in (60, 16, 16, 16, 12)]
+    # A rejection must not switch subsequent submissions to chunked mode.
+    copy(target, source)
+    assert calls[-1] == (60, kind, 123)
     assert pending["status"] == 0
 
 
@@ -313,7 +319,7 @@ def test_successful_native_copy_is_not_split(monkeypatch):
 
     state = copies._CudaErrorState(lambda: 0, lambda _status: b"success", memcpy=memcpy)
     monkeypatch.setattr(copies, "_xpu_error_state", lambda: state)
-    monkeypatch.setattr(copies, "_D2H_RETRY_CHUNK_BYTES", 16)
+    monkeypatch.setattr(copies, "_RETRY_CHUNK_BYTES", 16)
     monkeypatch.setattr(
         torch.cuda, "current_stream", lambda: SimpleNamespace(cuda_stream=123)
     )
@@ -338,12 +344,12 @@ def test_additional_native_error_is_not_misclassified_as_copy_rejection(monkeypa
         lambda: next(errors), lambda _status: b"test error", memcpy=memcpy
     )
     monkeypatch.setattr(copies, "_xpu_error_state", lambda: state)
-    monkeypatch.setattr(copies, "_D2H_RETRY_CHUNK_BYTES", 16)
+    monkeypatch.setattr(copies, "_RETRY_CHUNK_BYTES", 16)
     monkeypatch.setattr(
         torch.cuda, "current_stream", lambda: SimpleNamespace(cuda_stream=123)
     )
 
-    with pytest.raises(copies._D2HCopyError, match="Additional CUDA error") as raised:
+    with pytest.raises(copies._AsyncCopyError, match="Additional CUDA error") as raised:
         copies.copy_async_d2h(target, source)
 
     assert raised.value.status == 999
@@ -424,7 +430,7 @@ def test_failed_chunk_releases_transfer_host_reservation(monkeypatch):
         system_available=lambda: 1024,
         cgroup_available=lambda: None,
     )
-    with pytest.raises(copies._D2HCopyError):
+    with pytest.raises(copies._AsyncCopyError):
         transfer_tree_to_cpu(
             source,
             stream=torch.cuda.current_stream(source.device),
@@ -460,7 +466,7 @@ def test_native_retry_retains_source_until_completion(monkeypatch, separate_buff
 
     state = copies._CudaErrorState(get_error, native.describe, native.library, memcpy)
     monkeypatch.setattr(copies, "_xpu_error_state", lambda: state)
-    monkeypatch.setattr(copies, "_D2H_RETRY_CHUNK_BYTES", 16)
+    monkeypatch.setattr(copies, "_RETRY_CHUNK_BYTES", 16)
     if separate_buffers:
         monkeypatch.setattr(transfers, "_MAX_PACKED_TRANSFER_BYTES", 32)
     producer = torch.cuda.Stream(device=0)
@@ -481,3 +487,25 @@ def test_native_retry_retains_source_until_completion(monkeypatch, separate_buff
         assert calls == [64, 16, 16, 16, 16]
     finally:
         transfer.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
+def test_packed_h2d_retry_preserves_aliases_and_staging(monkeypatch):
+    from llmcompressor.streaming.activations.transfer import transfer_tree
+    from llmcompressor.streaming.loading.host_memory import HostMemoryBudget
+
+    source = torch.arange(15, dtype=torch.float32)
+    budget = HostMemoryBudget()
+    stream = torch.cuda.Stream()
+    calls, pending = install_rejection(monkeypatch, status=1)
+    with transfer_tree(
+        [source, source], "cuda:0", stream=stream, host_budget=budget
+    ) as transfer:
+        result = transfer.wait()
+        assert result[0] is result[1]
+        torch.testing.assert_close(result[0].cpu(), source)
+        assert transfer.cpu_buffer is not None
+        assert sum(r.committed_bytes for r in budget._reservations) == source.nbytes
+        assert pending["status"] == 0
+        assert [size for size, flag, _ in calls if flag] == [60, 16, 16, 16, 12]
+    assert not budget._reservations

@@ -461,6 +461,22 @@ worker only enqueues transfers and keeps each prepared object's completion event
 until activation. Copy streams are drained after all owner windows finish,
 including cleanup after a failed window.
 
+On CUDA-compatible XPU devices, asynchronous host-to-device (H2D) transfers
+use the same retry policy as activation D2H copies. This covers ordinary
+weight prefetch, buffered owner-local expert weights, and packed activation
+transfers with a copy stream. A rejected DMA submission can leave an error on
+the worker thread even when PyTorch returns a tensor and the event completes.
+For contiguous pinned weights, the worker checks the active Kunlun runtime's
+submission result directly so the error is handled at the originating tensor.
+
+Each transfer starts with a full-size request. If the request exceeds 256 MiB
+and returns CUDA status 1 or 999, the worker retries it in chunks of at most
+256 MiB on the same stream. The chunks reuse the original source and destination
+storage, including any offset into the pinned buffer. The transfer retains its
+staging reservation through the completion event. Pending errors, other statuses,
+failed chunks, and event failures propagate to the caller. Synchronous transfers
+and other backends keep their existing behavior.
+
 The device-transfer stage is capacity-gated. It may temporarily hold the
 current and next target on the execution device, so devices that cannot fit both
 working sets retain the one-target memory-minimal behavior. There is still one

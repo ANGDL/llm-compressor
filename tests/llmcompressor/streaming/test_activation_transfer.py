@@ -190,10 +190,10 @@ def test_large_d2h_batch_uses_individual_buffers_and_keeps_stream_ordering(monke
 def test_successful_packed_d2h_is_async_regardless_of_retry_chunk_size(
     monkeypatch, retry_chunk_bytes
 ):
-    from llmcompressor.streaming.activations import _copy as copies
+    from llmcompressor.streaming import _copy as copies
     from llmcompressor.streaming.activations import transfer as transfers
 
-    monkeypatch.setattr(copies, "_D2H_RETRY_CHUNK_BYTES", retry_chunk_bytes)
+    monkeypatch.setattr(copies, "_RETRY_CHUNK_BYTES", retry_chunk_bytes)
     submissions = []
     original_copy = transfers.copy_async_d2h
 

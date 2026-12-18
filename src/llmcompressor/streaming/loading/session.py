@@ -19,6 +19,7 @@ from llmcompressor.streaming.materialization import (
     WeightMaterializer,
 )
 
+from .._copy import to_device_async
 from .._logging import streaming_logger
 from .host_memory import HostMemoryBudget, HostMemoryReservation
 from .target import (
@@ -321,11 +322,8 @@ class PreparedSubgraphWeights:
                         value = values[name]
                         current_name = name
                         length = value.numel()
-                        values[name] = (
-                            pinned.narrow(0, offset, length)
-                            .view(value.shape)
-                            .to(device=resolved, non_blocking=True)
-                        )
+                        source = pinned.narrow(0, offset, length).view(value.shape)
+                        values[name] = to_device_async(source, resolved)
                         if self.reservation is not None:
                             self.reservation.release_committed(length * dtype.itemsize)
                         offset += length

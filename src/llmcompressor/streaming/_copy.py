@@ -1,9 +1,10 @@
-"""Checked asynchronous D2H copies for CUDA-compatible XPU runtimes."""
+"""Checked asynchronous host/device copies for CUDA-compatible XPU runtimes."""
 
 from __future__ import annotations
 
 import ctypes
 from collections.abc import Callable, Iterator
+from enum import IntEnum
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -12,11 +13,17 @@ import torch
 
 from llmcompressor.logger import logger
 
-_D2H_RETRY_CHUNK_BYTES = 256 * 2**20
+_RETRY_CHUNK_BYTES = 256 * 2**20
 _RETRYABLE_SUBMISSION_ERRORS = (1, 999)
 
 
-class _D2HCopyError(RuntimeError):
+class _CopyKind(IntEnum):
+    # cudaMemcpyKind values for explicit host/device transfers.
+    H2D = 1
+    D2H = 2
+
+
+class _AsyncCopyError(RuntimeError):
     def __init__(self, status: int, message: str, *, retryable: bool = True):
         super().__init__(message)
         self.status = status
@@ -38,10 +45,10 @@ class _CudaErrorState:
 
     def failure(
         self, status: int, context: str, *, retryable: bool = True
-    ) -> _D2HCopyError:
+    ) -> _AsyncCopyError:
         description = self.describe(status)
         detail = description.decode(errors="replace") if description else "unknown"
-        return _D2HCopyError(
+        return _AsyncCopyError(
             status, f"{context}: CUDA status {status} ({detail})", retryable=retryable
         )
 
@@ -68,7 +75,7 @@ def _load_xpu_error_state() -> _CudaErrorState:
     path = Path(information.filename.decode()).resolve()
     if "kunlun" not in path.name:
         raise RuntimeError(
-            f"XPU D2H error checking requires the active Kunlun runtime, got {path}"
+            f"XPU copy error checking requires the active Kunlun runtime, got {path}"
         )
     library = ctypes.CDLL(str(path))
     get_error = library.cudaGetLastError
@@ -100,13 +107,15 @@ def _xpu_error_state() -> _CudaErrorState | None:
 
 
 def _checked_copy(
-    target: torch.Tensor, source: torch.Tensor, state: _CudaErrorState
+    target: torch.Tensor, source: torch.Tensor, state: _CudaErrorState, kind: _CopyKind
 ) -> None:
+    host, device = (source, target) if kind == _CopyKind.H2D else (target, source)
     if (
         state.memcpy is not None
-        and source.is_cuda
-        and target.device.type == "cpu"
-        and target.is_pinned()
+        and device.is_cuda
+        and host.device.type == "cpu"
+        and host.is_pinned()
+        and source.nbytes > 0
         and source.layout == torch.strided
         and target.layout == torch.strided
         and source.shape == target.shape
@@ -122,35 +131,41 @@ def _checked_copy(
     ):
         stream = torch.cuda.current_stream()
         status = state.memcpy(
-            target.data_ptr(), source.data_ptr(), source.nbytes, 2, stream.cuda_stream
+            target.data_ptr(),
+            source.data_ptr(),
+            source.nbytes,
+            kind,
+            stream.cuda_stream,
         )
         if status:
             pending = state.get_error()
             if pending not in (0, status):
                 raise state.failure(
                     pending,
-                    "Additional CUDA error after rejected D2H submission",
+                    f"Additional CUDA error after rejected {kind.name} submission",
                     retryable=False,
                 )
-            raise state.failure(status, "Asynchronous D2H copy failed")
+            raise state.failure(status, f"Asynchronous {kind.name} copy failed")
         return
     try:
         target.copy_(source, non_blocking=True)
     except RuntimeError as error:
         status = state.get_error()
         if status:
-            raise state.failure(status, "Asynchronous D2H copy failed") from error
+            raise state.failure(
+                status, f"Asynchronous {kind.name} copy failed"
+            ) from error
         raise
     status = state.get_error()
     if status:
-        raise state.failure(status, "Asynchronous D2H copy failed")
+        raise state.failure(status, f"Asynchronous {kind.name} copy failed")
 
 
 def _chunks(
     target: torch.Tensor, source: torch.Tensor, max_bytes: int
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
     if max_bytes < source.element_size():
-        raise ValueError("D2H retry chunks must hold at least one tensor element")
+        raise ValueError("Copy retry chunks must hold at least one tensor element")
     if source.nbytes <= max_bytes:
         yield target, source
         return
@@ -167,44 +182,63 @@ def _chunks(
 
 
 @lru_cache(maxsize=None)
-def _warn_chunked_retry(status: int, max_bytes: int) -> None:
+def _warn_chunked_retry(kind: _CopyKind, status: int, max_bytes: int) -> None:
     logger.warning(
-        f"XPU asynchronous D2H submission failed with CUDA status {status}; "
+        f"XPU asynchronous {kind.name} submission failed with CUDA status {status}; "
         f"retrying in asynchronous chunks of at most {max_bytes} bytes"
     )
 
 
 def copy_async_d2h(target: torch.Tensor, source: torch.Tensor) -> None:
-    """Copy on the current stream, retrying rejected XPU submissions in chunks.
+    """Copy to host storage retained by the caller until event completion."""
+    _copy_async(target, source, _CopyKind.D2H)
 
-    Callers retain both tensors until their completion event has synchronized.
-    Other backends keep their ordinary full-size asynchronous copy unchanged.
-    """
+
+def copy_async_h2d(target: torch.Tensor, source: torch.Tensor) -> None:
+    """Copy from host storage retained by the caller until event completion."""
+    _copy_async(target, source, _CopyKind.H2D)
+
+
+def to_device_async(source: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Allocate independent weight storage on the current transfer stream."""
+    if _xpu_error_state() is None:
+        return source.to(device=device, non_blocking=True)
+    # Tensor.to can return successfully after a rejected XPU submission.
+    # Allocate once so retries can fill the same destination in place.
+    target = torch.empty_like(source, device=device)
+    copy_async_h2d(target, source)
+    return target
+
+
+def _copy_async(target: torch.Tensor, source: torch.Tensor, kind: _CopyKind) -> None:
+    """Retry only the rejected submission on the current stream."""
     state = _xpu_error_state()
     if state is None:
         target.copy_(source, non_blocking=True)
         return
     pending = state.get_error()
     if pending:
-        raise state.failure(pending, "CUDA error pending before asynchronous D2H copy")
+        raise state.failure(
+            pending, f"CUDA error pending before asynchronous {kind.name} copy"
+        )
     try:
-        _checked_copy(target, source, state)
-    except _D2HCopyError as error:
+        _checked_copy(target, source, state, kind)
+    except _AsyncCopyError as error:
         if (
             not error.retryable
             or error.status not in _RETRYABLE_SUBMISSION_ERRORS
-            or source.nbytes <= _D2H_RETRY_CHUNK_BYTES
+            or source.nbytes <= _RETRY_CHUNK_BYTES
             or target.shape != source.shape
             or target.dtype != source.dtype
             or source.layout != torch.strided
             or target.layout != torch.strided
         ):
             raise
-        _warn_chunked_retry(error.status, _D2H_RETRY_CHUNK_BYTES)
+        _warn_chunked_retry(kind, error.status, _RETRY_CHUNK_BYTES)
         try:
             for target_chunk, source_chunk in _chunks(
-                target, source, _D2H_RETRY_CHUNK_BYTES
+                target, source, _RETRY_CHUNK_BYTES
             ):
-                _checked_copy(target_chunk, source_chunk, state)
+                _checked_copy(target_chunk, source_chunk, state, kind)
         except BaseException as retry_error:
             raise retry_error from error

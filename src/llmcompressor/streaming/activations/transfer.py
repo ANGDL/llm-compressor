@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from ._copy import copy_async_d2h
+from .._copy import copy_async_d2h, copy_async_h2d
 from .store import _tensors
 
 if TYPE_CHECKING:
@@ -288,7 +288,7 @@ def transfer_tree(
     device_budget: DeviceMemoryBudget | None = None,
     owner: str = "packed H2D",
 ) -> TreeTransfer:
-    """Pack one CPU tensor tree into a pinned buffer and transfer it in one copy."""
+    """Pack one CPU tensor tree into a pinned buffer and submit it as one transfer."""
 
     resolved = torch.device(device)
     plan = _TransferPlan({})
@@ -335,7 +335,7 @@ def transfer_tree(
                 reconstructed = _unpack(value, device_buffer, plan, {})
                 event = torch.cuda.Event()
                 try:
-                    device_buffer.copy_(cpu_buffer, non_blocking=True)
+                    copy_async_h2d(device_buffer, cpu_buffer)
                     event.record(stream)
                 except BaseException:
                     stream.synchronize()

@@ -6,6 +6,7 @@ from contextlib import nullcontext
 import pytest
 import torch
 
+from llmcompressor.streaming import _copy as copies
 from llmcompressor.streaming.admission import DeviceMemoryBudget
 from llmcompressor.streaming.checkpoint import SafetensorsWeightSource
 from llmcompressor.streaming.loading import (
@@ -260,6 +261,7 @@ def test_async_weight_staging_allocates_per_dtype_and_cleans_up(
                 raise RuntimeError("pinned allocation failed")
         return original_empty(*args, **kwargs)
 
+    monkeypatch.setattr(copies, "_xpu_error_state", lambda: None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "Stream", lambda **_kwargs: Stream())
     execution_stream = Stream()
@@ -295,3 +297,71 @@ def test_async_weight_staging_allocates_per_dtype_and_cleans_up(
     assert not prepared.targets
     assert not budget._reservations
     assert_all_meta(session.model)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an XPU device")
+@pytest.mark.parametrize("fail_chunk", [False, True])
+def test_xpu_weight_retry_uses_prefetch_stream_and_releases_staging(
+    tmp_path, monkeypatch, fail_chunk
+):
+    native = copies._xpu_error_state()
+    if native is None:
+        pytest.skip("requires the CUDA-compatible XPU runtime")
+
+    calls = []
+
+    def memcpy(dst, src, size, kind, stream):
+        calls.append((size, kind, stream))
+        if len(calls) == 1:
+            return 1
+        if fail_chunk and len(calls) == 3:
+            return 999
+        return native.memcpy(dst, src, size, kind, stream)
+
+    state = copies._CudaErrorState(native.get_error, native.describe, memcpy=memcpy)
+    monkeypatch.setattr(copies, "_xpu_error_state", lambda: state)
+    monkeypatch.setattr(copies, "_RETRY_CHUNK_BYTES", 48)
+    reference = SessionModel()
+    model = build_meta_model(SessionModel)
+    session = SubgraphWeightSession(
+        model, SafetensorsWeightSource(checkpoint_for(reference, tmp_path))
+    )
+    plan = session.plan(subgraph_for("embed"))
+    budget = HostMemoryBudget()
+    device_budget = DeviceMemoryBudget(available_bytes=1024, safety_reserve_fraction=0)
+    size = session.estimate_preparation(plan, dtype=torch.float32)
+    prepared = session.prepare(
+        plan, dtype=torch.float32, reservation=budget.reserve("prepared", size)
+    )
+    stream = torch.cuda.Stream(device=0)
+    transfer = budget.reserve("pinned", prepared.nbytes)
+    device = device_budget.reserve("weights", prepared.nbytes, device="cuda:0")
+
+    def enqueue():
+        prepared.move_to_async(
+            "cuda:0",
+            transfer_stream=stream,
+            transfer_reservation=transfer,
+            device_reservation=device,
+        )
+
+    if fail_chunk:
+        with pytest.raises(copies._AsyncCopyError, match="H2D") as raised:
+            enqueue()
+        assert raised.value.status == 999
+        assert raised.value.__cause__.status == 1
+        assert prepared._transfer_stream is None
+        assert not prepared.targets
+    else:
+        enqueue()
+        assert prepared._transfer_sources[0].is_pinned()
+        assert transfer.committed_bytes == 128
+        with session.installed(prepared):
+            assert prepared._transfer_sources is None
+            assert transfer.closed
+            torch.testing.assert_close(model.embed.weight.cpu(), reference.embed.weight)
+    expected = [128, 48, 48] if fail_chunk else [128, 48, 48, 32]
+    assert calls == [(size, 1, stream.cuda_stream) for size in expected]
+    assert not budget._reservations
+    assert device_budget.usable_bytes("cuda:0") == 1024
+    assert_all_meta(model)
