@@ -48,6 +48,11 @@ parser.add_argument(
     action="store_true",
     help="Store weight quantization scales as float32 for native-kernel compatibility.",
 )
+parser.add_argument(
+    "--skip-autosmooth",
+    action="store_true",
+    help="Skip AutoSmooth and run GPTQ directly.",
+)
 args = parser.parse_args()
 if args.num_calibration_samples < 1 or args.max_sequence_length < 1:
     parser.error("calibration samples and sequence length must be positive")
@@ -131,19 +136,23 @@ scheme = preset_name_to_scheme("W8A8", ["Linear"])
 if args.use_float32_scale_dtype:
     scheme.weights.scale_dtype = torch.float32
 
-recipe = [
-    AutoSmoothModifier(
-        activation_scale_type="max",
-        norm_func="adaptive",
-        mappings=mapping,
-    ),
+recipe = []
+if not args.skip_autosmooth:
+    recipe.append(
+        AutoSmoothModifier(
+            activation_scale_type="max",
+            norm_func="adaptive",
+            mappings=mapping,
+        )
+    )
+recipe.append(
     GPTQModifier(
         config_groups={"group_0": scheme},
         ignore=["re:.*lm_head", "re:.*mlp.gate$"],
         actorder=None,
         batched_quantization=1,
-    ),
-]
+    )
+)
 
 oneshot(
     model=model,
