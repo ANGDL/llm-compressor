@@ -942,6 +942,14 @@ modifiers or execute any target. It validates every completed shard under
 `work_dir/publish` against that run identity, writes any still-missing static
 model tensors, and then publishes the checkpoint.
 
+For single-process expert parallelism, recovery repeats the same group
+coalescing and output projection planning. The direct writer drains target
+writes and records the actual owner/window shard names and state digests in
+`publish/.streaming-state/ep-targets` before writing static tensors. Keep this
+file with the shards. Missing, extra or changed target records prevent recovery.
+If an older EP run lacks this file, rerun quantization. This mechanism does not
+enable independent windows in checkpoint-progress mode.
+
 ### Shared calibration data helpers
 
 Streaming examples use the public helpers in `llmcompressor.datasets` to load

@@ -342,3 +342,22 @@ def test_direct_writer_publishes_state_only_after_header_validation(
 
     assert not list(tmp_path.glob("*.safetensors"))
     assert not list((tmp_path / ".streaming-state").glob("*.json"))
+
+
+def test_ep_target_manifest_detects_missing_and_changed_windows(tmp_path):
+    writer = DirectSafetensorsWriter(tmp_path, run_fingerprint="run")
+    with pytest.raises(RuntimeError, match="Missing completed EP"):
+        writer.verify_expert_targets([])
+    with AsyncDirectSafetensorsWriter(writer, max_pending=2) as queue:
+        for i in range(2):
+            queue.write_shard(f"subgraph-00000-r0-w{i}", {f"e{i}": torch.ones(1)})
+        queue.flush()
+        writer.commit_expert_targets()
+        queue.write_shard("static-00000", {"extra": torch.ones(1)})
+    states = writer.committed_metadata()
+    writer.verify_expert_targets(states)
+    with pytest.raises(RuntimeError, match="changed EP"):
+        writer.verify_expert_targets(states[:-1])
+    states[-1]["tensor_names"] = ["replacement"]
+    with pytest.raises(RuntimeError, match="changed EP"):
+        writer.verify_expert_targets(states)

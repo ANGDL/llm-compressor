@@ -772,6 +772,29 @@ class DirectSafetensorsWriter:
             states.append(state)
         return states
 
+    def _expert_target_record(self, states):
+        return {
+            "run_fingerprint": self.run_fingerprint,
+            "shards": {
+                state["output_shard"]: fingerprint_json(state)
+                for state in states
+                if state["output_shard"].startswith("model-subgraph-")
+            },
+        }
+
+    def commit_expert_targets(self) -> None:
+        """Seal actual owner/window shards before static tensors can be added."""
+        record = self._expert_target_record(self.committed_metadata())
+        _atomic_json(self.states_dir / "ep-targets", record)
+
+    def verify_expert_targets(self, states) -> None:
+        path = self.states_dir / "ep-targets"
+        if not path.is_file():
+            raise RuntimeError("Missing completed EP target shard manifest")
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if record != self._expert_target_record(states):
+            raise RuntimeError("Incomplete or changed EP target shards")
+
     def write_shard(
         self,
         shard_id: str,
@@ -865,6 +888,15 @@ class AsyncDirectSafetensorsWriter(AbstractContextManager):
         with self._condition:
             self._check_open()
             self._poll_completed()
+
+    def flush(self) -> None:
+        """Wait for queued writes once all target producers have returned."""
+        with self._condition:
+            self._check_open()
+            self._condition.wait_for(lambda: self._preparing == 0)
+            while self._pending:
+                self._condition.wait_for(lambda: self._pending[0][1].done())
+                self._wait_oldest()
 
     def _poll_completed(self) -> None:
         while self._pending and self._pending[0][1].done():

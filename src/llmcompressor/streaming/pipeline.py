@@ -1160,26 +1160,30 @@ def _complete_direct_writer_staging(
     dtype_policy: StreamingDTypePolicy | None,
     target_dtype: torch.dtype,
     run_fingerprint: str,
+    expert_parallel: bool = False,
 ) -> None:
     """Validate completed targets and append only missing static tensors."""
 
     writer = DirectSafetensorsWriter(publish_dir, run_fingerprint=run_fingerprint)
     states = writer.committed_metadata()
-    required_target_shards = {
-        f"model-subgraph-{index:05d}.safetensors"
-        for index in range(len(adapter.target_groups))
-    }
-    available_target_shards = {
-        state["output_shard"]
-        for state in states
-        if state["output_shard"].startswith("model-subgraph-")
-    }
-    if available_target_shards != required_target_shards:
-        raise RuntimeError(
-            "Direct-writer staging does not contain every completed target: "
-            f"expected={len(required_target_shards)}, "
-            f"actual={len(available_target_shards)}"
-        )
+    if expert_parallel:
+        writer.verify_expert_targets(states)
+    else:
+        required_target_shards = {
+            f"model-subgraph-{index:05d}.safetensors"
+            for index in range(len(adapter.target_groups))
+        }
+        available_target_shards = {
+            state["output_shard"]
+            for state in states
+            if state["output_shard"].startswith("model-subgraph-")
+        }
+        if available_target_shards != required_target_shards:
+            raise RuntimeError(
+                "Direct-writer staging does not contain every completed target: "
+                f"expected={len(required_target_shards)}, "
+                f"actual={len(available_target_shards)}"
+            )
 
     written = {name for state in states for name in state.get("tensor_names", ())}
     static_indices = []
@@ -1263,6 +1267,57 @@ def _copy_remaining_tensors(
         del value
 
 
+def _plan_target_groups(
+    adapter, recipe, expert_parallel, checkpoint_progress, targets_per_subgraph
+):
+    """Build the same projected graph and groups for execution and recovery."""
+    execution = adapter.execution
+    target_groups = adapter.target_groups
+    if not target_groups:
+        raise ValueError("Streaming execution plan contains no target groups")
+    if any(len(group) > targets_per_subgraph for group in target_groups):
+        raise ValueError(
+            "Streaming trace produced a target group larger than the requested "
+            f"targets_per_subgraph={targets_per_subgraph}"
+        )
+    unsupported_grouped_adapters = [
+        type(adapter).__name__
+        for adapter in modifier_adapters(recipe.modifiers)
+        if not adapter.supports_target_groups
+        and any(len(group) > 1 for group in target_groups)
+    ]
+    if unsupported_grouped_adapters:
+        raise ModifierContractError(
+            "Streaming target grouping is incompatible with "
+            f"{', '.join(unsupported_grouped_adapters)}; use "
+            "sequential_targets_per_subgraph=1"
+        )
+    for group in target_groups:
+        adapter.plan_group(group)
+    window_adapter = (
+        get_modifier_memory_adapter(recipe.modifiers[0])
+        if expert_parallel is not None
+        and not checkpoint_progress
+        and len(recipe.modifiers) == 1
+        else None
+    )
+    output_projections = {}
+    if getattr(window_adapter, "supports_independent_expert_windows", False):
+        target_groups = coalesce_expert_regions(adapter, expert_parallel)
+        output_projections = plan_expert_output_projections(
+            adapter, target_groups, expert_parallel
+        )
+        if output_projections:
+            execution = replace(
+                execution,
+                graph_fingerprint=fingerprint_execution_graph(
+                    (adapter.prefix, *adapter.target_subgraphs)
+                ),
+            )
+            adapter.execution = execution
+    return target_groups, window_adapter, output_projections
+
+
 def _run_subgraph_streaming_pipeline(
     *,
     adapter: TracedBoundaryAdapter,
@@ -1328,49 +1383,9 @@ def _run_subgraph_streaming_pipeline(
     execution = replace(execution, input_fingerprint=calibration_batches.fingerprint)
     adapter.execution = execution
     execution.validate(adapter.model, adapter.targets)
-    target_groups = adapter.target_groups
-    if not target_groups:
-        raise ValueError("Streaming execution plan contains no target groups")
-    if any(len(group) > targets_per_subgraph for group in target_groups):
-        raise ValueError(
-            "Streaming trace produced a target group larger than the requested "
-            f"targets_per_subgraph={targets_per_subgraph}"
-        )
-    unsupported_grouped_adapters = [
-        type(adapter).__name__
-        for adapter in modifier_adapters(recipe.modifiers)
-        if not adapter.supports_target_groups
-        and any(len(group) > 1 for group in target_groups)
-    ]
-    if unsupported_grouped_adapters:
-        raise ModifierContractError(
-            "Streaming target grouping is incompatible with "
-            f"{', '.join(unsupported_grouped_adapters)}; use "
-            "sequential_targets_per_subgraph=1"
-        )
-    for group in target_groups:
-        adapter.plan_group(group)
-    window_adapter = (
-        get_modifier_memory_adapter(recipe.modifiers[0])
-        if expert_parallel is not None
-        and not checkpoint_progress
-        and len(recipe.modifiers) == 1
-        else None
+    target_groups, window_adapter, output_projections = _plan_target_groups(
+        adapter, recipe, expert_parallel, checkpoint_progress, targets_per_subgraph
     )
-    output_projections = {}
-    if getattr(window_adapter, "supports_independent_expert_windows", False):
-        target_groups = coalesce_expert_regions(adapter, expert_parallel)
-        output_projections = plan_expert_output_projections(
-            adapter, target_groups, expert_parallel
-        )
-        if output_projections:
-            execution = replace(
-                execution,
-                graph_fingerprint=fingerprint_execution_graph(
-                    (adapter.prefix, *adapter.target_subgraphs)
-                ),
-            )
-            adapter.execution = execution
     run_fingerprint = _initialize_run(
         checkpoint=checkpoint,
         artifact_dir=artifact_dir,
@@ -1386,7 +1401,7 @@ def _run_subgraph_streaming_pipeline(
         seed=seed,
         pack_to_int8=pack_to_int8,
         replace_existing=not checkpoint_progress,
-        execution=execution or adapter.execution,
+        execution=adapter.execution,
         expert_parallel=expert_parallel,
         expert_parallel_token_budget=expert_parallel_token_budget,
         target_groups=target_groups,
@@ -2817,6 +2832,10 @@ def _run_subgraph_streaming_pipeline(
     try:
         with _stage_logger(adapter.model, "[finalize] write static tensors", device):
             if direct_writer is not None:
+                if expert_parallel is not None:
+                    if async_direct_writer is not None:
+                        async_direct_writer.flush()
+                    direct_writer_base.commit_expert_targets()
                 _write_remaining_direct_shards(
                     writer=direct_writer,
                     source=source,

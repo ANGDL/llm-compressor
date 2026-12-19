@@ -355,3 +355,33 @@ def test_tiny_kimi_k3_streaming_wna8_end_to_end(tmp_path):
         ).eval()
     assert loaded.can_generate()
     assert callable(loaded.generate)
+
+
+def test_kimi_ep_finalize_only_recovers_actual_windows(
+    tmp_path, monkeypatch, tiny_native_kimi_checkpoint
+):
+    import llmcompressor.streaming.pretrained as frontend
+
+    original = KIMI_K3_WNA8.streaming_oneshot
+
+    def run(**kwargs):
+        def fail(**_kwargs):
+            raise RuntimeError("stop before publication")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(frontend, "finalize_streaming_checkpoint", fail)
+            with pytest.raises(RuntimeError, match="stop before publication"):
+                original(**kwargs)
+
+        def unexpected(**_kwargs):
+            pytest.fail("finalize_only must not execute the pipeline")
+
+        monkeypatch.setattr(frontend, "run_subgraph_streaming_pipeline", unexpected)
+        return original(**{**kwargs, "finalize_only": True})
+
+    monkeypatch.setattr(
+        "tests.llmcompressor.streaming.test_kimi_k3_e2e.streaming_oneshot", run
+    )
+    _run_kimi_k3_wna8_cli(
+        tmp_path, monkeypatch, tiny_native_kimi_checkpoint, gptq=False, parallel=True
+    )

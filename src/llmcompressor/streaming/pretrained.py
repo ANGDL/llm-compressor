@@ -65,6 +65,7 @@ from .parallel.token_budget import validate_token_budget
 from .pipeline import (
     _complete_direct_writer_staging,
     _initialize_run,
+    _plan_target_groups,
     run_subgraph_streaming_pipeline,
 )
 from .propagation import resolve_propagate_error
@@ -655,6 +656,13 @@ def streaming_oneshot_from_pretrained(
                 )
             artifact_dir = work / "artifacts"
             staging_dir = publish
+            target_groups, _, _ = _plan_target_groups(
+                adapter,
+                parsed_recipe,
+                expert_parallel,
+                checkpoint_progress,
+                sequential_targets_per_subgraph,
+            )
             run_fingerprint = _initialize_run(
                 checkpoint=checkpoint,
                 artifact_dir=artifact_dir,
@@ -673,7 +681,7 @@ def streaming_oneshot_from_pretrained(
                 execution=adapter.execution,
                 expert_parallel=expert_parallel,
                 expert_parallel_token_budget=expert_parallel_token_budget,
-                target_groups=adapter.target_groups,
+                target_groups=target_groups,
                 propagate_error=propagate_error,
             )
             _complete_direct_writer_staging(
@@ -684,6 +692,7 @@ def streaming_oneshot_from_pretrained(
                 dtype_policy=dtype_policy,
                 target_dtype=target_dtype,
                 run_fingerprint=run_fingerprint,
+                expert_parallel=expert_parallel is not None,
             )
         else:
             if not checkpoint_progress and publish.exists():
