@@ -1523,3 +1523,54 @@ def test_streaming_awq_matches_sequential_oneshot(tmp_path):
         ),
         fingerprint="7",
     )
+
+
+@pytest.mark.parametrize("checkpoint_progress", [False, True])
+def test_pretrained_output_checks_inputs_and_shards(
+    tmp_path, monkeypatch, checkpoint_progress
+):
+    config = Qwen3Config(
+        vocab_size=32, hidden_size=8, intermediate_size=16, num_hidden_layers=1,
+        num_attention_heads=2, num_key_value_heads=1, head_dim=4,
+        max_position_embeddings=32, tie_word_embeddings=True,
+    )
+    checkpoint = tmp_path / "checkpoint"
+    Qwen3ForCausalLM(config).save_pretrained(checkpoint, safe_serialization=True)
+    work = tmp_path / "work"
+
+    def run(**changes):
+        kwargs = dict(
+            model=checkpoint,
+            dataset=_calibration_data(),
+            dataset_fingerprint="same",
+            recipe=_imatrix_recipe(),
+            output_dir=tmp_path / "output",
+            work_dir=work,
+            num_calibration_samples=2,
+            max_seq_length=4,
+            target_dtype=torch.float32,
+            checkpoint_progress=checkpoint_progress,
+            device="cpu",
+        )
+        return streaming_oneshot(**{**kwargs, **changes})
+
+    output = run()
+    monkeypatch.setattr(
+        "llmcompressor.streaming.pretrained.run_subgraph_streaming_pipeline",
+        Mock(side_effect=AssertionError("must not requantize")),
+    )
+    assert run() == output
+    assert not work.exists()
+    changed = _calibration_data()
+    changed.dataset[0]["input_ids"][0] = 7
+    for change in (
+        {"dataset": changed},
+        {"recipe": [QuantizationModifier(scheme="W8A8", ignore=["lm_head"])]},
+        {"processor_identity": {"version": 2}},
+    ):
+        with pytest.raises(ArtifactCompatibilityError, match="different run"):
+            run(**change)
+    next(output.glob("*.safetensors")).unlink()
+    with pytest.raises(ArtifactCompatibilityError, match="changed published"):
+        run()
+    assert not work.exists()

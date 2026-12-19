@@ -1475,6 +1475,26 @@ No unpacked INT4 checkpoint may be written as an intermediate normal-run output.
 Do not load `work_dir/publish` while quantization is running. Only an output
 directory containing `FINALIZED` is a published checkpoint.
 
+### Reusing a published output
+
+Both `streaming_oneshot` frontends validate the versioned JSON record in
+`FINALIZED` before returning an existing directory. A retry reads the actual
+calibration batches again, including batches supplied by a callable. Supply a
+fresh iterator or a replayable dataset. Pretrained mode also rebuilds the
+trace and execution plan. Keep batch ordering deterministic. For custom
+boundary functions, change `candidate_config` when the implementation or
+captured state changes without a change to the function name.
+
+A matching request skips quantization after checking the config, index, recipe
+when present, shard sizes and the indexed tensor names in each shard header.
+These checks do not hash all weight bytes. The source uses the usual checkpoint
+fingerprint based on config, index, shard names, sizes and modification times.
+
+An empty legacy marker, a mismatched request or incomplete files cannot be used
+for automatic reuse. Choose a new output directory or pass
+`overwrite_output=True` to replace an existing output intentionally. Use
+separate, non-nested source, output and work directories.
+
 ## Memory model
 
 Define:

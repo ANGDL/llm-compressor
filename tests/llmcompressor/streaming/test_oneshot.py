@@ -4,7 +4,7 @@ import pytest
 import torch
 import yaml
 
-from llmcompressor.streaming import streaming_oneshot
+from llmcompressor.streaming import ArtifactCompatibilityError, streaming_oneshot
 from llmcompressor.utils.dev import resolve_execution_device
 from tests.llmcompressor.streaming.test_quantize import TwoLayer, prepare, scheme
 
@@ -127,7 +127,8 @@ def test_streaming_oneshot_runs_three_stages_and_resumes(tmp_path):
         validate_config=False,
     )
     assert resumed == output
-    assert calls == ["dataset"]
+    # A reuse check reads the actual inputs even if the declared ID is unchanged.
+    assert calls == ["dataset", "dataset"]
     assert not work.exists()
 
 
@@ -140,6 +141,7 @@ def test_streaming_oneshot_runs_three_stages_and_resumes(tmp_path):
     ],
 )
 def test_boundary_mode_retains_work_after_failure(tmp_path, monkeypatch, failed_stage):
+    checkpoint, _, _, inputs = prepare(tmp_path)
     work = tmp_path / "output.work"
     artifact = work / "artifacts" / "progress"
     artifact.parent.mkdir(parents=True)
@@ -161,10 +163,10 @@ def test_boundary_mode_retains_work_after_failure(tmp_path, monkeypatch, failed_
     with pytest.raises(RuntimeError, match="injected stage failure"):
         streaming_oneshot(
             model_factory=TwoLayer,
-            checkpoint=tmp_path / "checkpoint",
+            checkpoint=checkpoint,
             output_dir=tmp_path / "output",
             work_dir=work,
-            calibration_batches=[],
+            calibration_batches=inputs,
             targets=("layers.0", "layers.1"),
             recipe={"GPTQModifier": {}},
             dataset_fingerprint="c" * 64,
@@ -210,3 +212,38 @@ def test_streaming_rejects_overlapping_work_paths(
 
     with pytest.raises(ValueError, match="work_dir|output_dir"):
         streaming_oneshot(**arguments)
+
+
+def test_boundary_output_requires_matching_request_and_complete_files(tmp_path):
+    checkpoint, _, _, inputs = prepare(tmp_path)
+    kwargs = dict(
+        model_factory=TwoLayer,
+        checkpoint=checkpoint,
+        output_dir=tmp_path / "output",
+        calibration_batches=inputs,
+        targets=("layers.0", "layers.1"),
+        recipe={"GPTQModifier": {}},
+        dataset_fingerprint="c" * 64,
+        schemes={"layers.0": scheme()},
+        target_dtype=torch.float32,
+        validate_config=False,
+    )
+    output = streaming_oneshot(**kwargs)
+    for change in (
+        {"calibration_batches": [inputs[0] + 1, inputs[1]]},
+        {"dataset_fingerprint": "d" * 64},
+        {"recipe": {"GPTQModifier": {"block_size": 32}}},
+        {"schemes": {"layers.1": scheme()}},
+        {"pack_to_int8": False},
+    ):
+        with pytest.raises(ArtifactCompatibilityError, match="different run"):
+            streaming_oneshot(**{**kwargs, **change})
+
+    (output / "config.json").write_text("{}")
+    with pytest.raises(ArtifactCompatibilityError, match="changed published"):
+        streaming_oneshot(**kwargs)
+    (output / "FINALIZED").write_bytes(b"")
+    with pytest.raises(ArtifactCompatibilityError, match="legacy FINALIZED"):
+        streaming_oneshot(**kwargs)
+    assert streaming_oneshot(**kwargs, overwrite_output=True) == output
+    assert streaming_oneshot(**kwargs) == output

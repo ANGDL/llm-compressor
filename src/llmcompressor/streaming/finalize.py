@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -40,6 +41,50 @@ def _atomic_json(path: Path, value: Any) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _publication_record(path: Path, fingerprint: str) -> dict[str, Any]:
+    """Record small output metadata without reading multi-terabyte payloads."""
+    return {
+        "version": 1,
+        "request_fingerprint": fingerprint,
+        "metadata": {
+            name: hashlib.sha256((path / name).read_bytes()).hexdigest()
+            for name in ("config.json", _INDEX_NAME, RECIPE_FILE_NAME)
+            if (path / name).is_file()
+        },
+        "shards": {
+            shard.name: shard.stat().st_size for shard in path.glob("*.safetensors")
+        },
+    }
+
+
+def validate_published_output(path: Path, fingerprint: str) -> None:
+    """Only reuse a matching publication with a complete indexed tensor set."""
+    try:
+        record = json.loads((path / _FINALIZED).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ArtifactCompatibilityError(
+            f"Invalid or legacy FINALIZED marker in {path}. Use a new directory."
+        ) from error
+    if not isinstance(record, dict) or record.get("request_fingerprint") != fingerprint:
+        raise ArtifactCompatibilityError(
+            f"Published output {path} belongs to a different run"
+        )
+    if record != _publication_record(path, fingerprint):
+        raise ArtifactCompatibilityError(
+            f"Incomplete or changed published output: {path}"
+        )
+    index = json.loads((path / _INDEX_NAME).read_text(encoding="utf-8"))
+    actual = {}
+    for name in record["shards"]:
+        headers, _ = _read_shard_headers(path / name)
+        for key in headers:
+            if key in actual:
+                raise ArtifactCompatibilityError(f"Duplicate published tensor {key}")
+            actual[key] = name
+    if not actual or actual != index["weight_map"]:
+        raise ArtifactCompatibilityError("Published shards disagree with the index")
+
+
 def _publish_state_path(staging: Path) -> Path:
     return staging.parent / f".{staging.name}{_PUBLISH_STATE_SUFFIX}"
 
@@ -72,6 +117,7 @@ def _recover_published_output(
     state_path: Path,
     output: Path,
     backup: Path,
+    fingerprint: str | None,
 ) -> bool:
     state = _read_publish_state(state_path)
     if state is None:
@@ -79,6 +125,9 @@ def _recover_published_output(
     phase = state["phase"]
     if phase == "installed" or phase == "cleaned":
         if output.is_dir() and (output / _FINALIZED).is_file():
+            if fingerprint is None:
+                raise ArtifactCompatibilityError("Cannot verify installed publication")
+            validate_published_output(output, fingerprint)
             shutil.rmtree(output / ".streaming-state", ignore_errors=True)
             if backup.exists():
                 shutil.rmtree(backup)
@@ -227,6 +276,7 @@ def finalize_streaming_checkpoint(
     overwrite_output: bool = False,
     recipe_yaml: str | None = None,
     expected_run_fingerprint: str | None = None,
+    request_fingerprint: str | None = None,
 ) -> Path:
     """Publish complete staging shards as a standard indexed checkpoint."""
     source_dir = Path(checkpoint).expanduser().resolve()
@@ -242,6 +292,7 @@ def finalize_streaming_checkpoint(
         state_path=publish_state,
         output=output,
         backup=backup,
+        fingerprint=request_fingerprint or expected_run_fingerprint,
     ):
         return output
     if output.exists() and any(output.iterdir()) and not overwrite_output:
@@ -455,7 +506,8 @@ def finalize_streaming_checkpoint(
         if copy_auxiliary_files:
             for path in source_dir.iterdir():
                 if (
-                    path.name in {"config.json", RECIPE_FILE_NAME, _INDEX_NAME}
+                    path.name
+                    in {"config.json", RECIPE_FILE_NAME, _INDEX_NAME, _FINALIZED}
                     or path.suffix == ".safetensors"
                 ):
                     continue
@@ -467,7 +519,12 @@ def finalize_streaming_checkpoint(
 
         if validate_config:
             _validate_transformers_config(temporary)
-        (temporary / _FINALIZED).write_bytes(b"")
+        _atomic_json(
+            temporary / _FINALIZED,
+            _publication_record(
+                temporary, request_fingerprint or expected_run_fingerprint
+            ),
+        )
         if publish_in_place:
             _write_publish_state(
                 publish_state,

@@ -392,7 +392,7 @@ def _normalized_recipe_payload(recipe: Recipe) -> dict[str, Any]:
 def _initialize_run(
     *,
     checkpoint: str | Path,
-    artifact_dir: Path,
+    artifact_dir: Path | None,
     recipe: Recipe,
     dataset_fingerprint: str,
     targets: tuple[str, ...],
@@ -462,6 +462,8 @@ def _initialize_run(
             },
         }
     )
+    if artifact_dir is None:
+        return run_fingerprint
     manifest = StreamingRunManifest(
         source=source_info,
         recipe=RecipeInfo(fingerprint_json(normalized_recipe)),

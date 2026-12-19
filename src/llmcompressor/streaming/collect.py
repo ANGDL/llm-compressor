@@ -24,6 +24,7 @@ from .artifacts import (
     fingerprint_json,
 )
 from .execution import (
+    FrozenCalibrationInputs,
     fingerprint_streaming_value,
     fingerprint_streaming_values,
     freeze_calibration_inputs,
@@ -191,16 +192,17 @@ def collect_calibration_statistics(
         statistics_cache is not None
         or candidate_config is not None
         or prefix_fingerprint
+        or isinstance(calibration_batches, FrozenCalibrationInputs)
     ):
-        frozen = freeze_calibration_inputs(
-            calibration_batches()
-            if callable(calibration_batches)
-            else calibration_batches,
-            f"{artifact_dir}/cache-inputs",
-        )
-        calibration_batches = frozen
+        if not isinstance(calibration_batches, FrozenCalibrationInputs):
+            calibration_batches = freeze_calibration_inputs(
+                calibration_batches()
+                if callable(calibration_batches)
+                else calibration_batches,
+                f"{artifact_dir}/cache-inputs",
+            )
         input_identity = {
-            "inputs": frozen.fingerprint,
+            "inputs": calibration_batches.fingerprint,
             "transform": fingerprint_streaming_value(candidate_config),
             "prefix": prefix_fingerprint,
             "algorithms": sorted(algorithms),

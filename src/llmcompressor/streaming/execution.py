@@ -203,7 +203,9 @@ class FrozenCalibrationInputs(Sequence):
         return self.store.get(0, index)
 
 
-def freeze_calibration_inputs(batches, root: str | Path) -> FrozenCalibrationInputs:
+def freeze_calibration_inputs(
+    batches, root: str | Path, *, traced: bool = True
+) -> FrozenCalibrationInputs:
     from .activations import DiskBoundaryActivationStore
     from .admission import DiskSpaceBudget
 
@@ -215,7 +217,7 @@ def freeze_calibration_inputs(batches, root: str | Path) -> FrozenCalibrationInp
     def snapshot():
         nonlocal count, contract
         for index, batch in enumerate(batches):
-            current = streaming_input_contract(batch)
+            current = streaming_input_contract(batch) if traced else None
             if contract is None:
                 contract = current
             elif current != contract:

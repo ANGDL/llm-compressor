@@ -8,6 +8,7 @@ from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from copy import deepcopy
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import Any
 
@@ -49,7 +50,7 @@ from ._cleanup import cleanup_successful_work_dir as _cleanup_successful_work_di
 from .artifacts import fingerprint_json
 from .checkpoint import with_work_directory_lock
 from .execution import freeze_calibration_inputs
-from .finalize import finalize_streaming_checkpoint
+from .finalize import finalize_streaming_checkpoint, validate_published_output
 from .loading import build_meta_model
 from .materialization import (
     CastWeightMaterializer,
@@ -424,16 +425,22 @@ def streaming_oneshot_from_pretrained(
         resolved_checkpoint
     ) or resolved_checkpoint.is_relative_to(resolved_work):
         raise ValueError("work_dir and checkpoint must use separate directories")
+    if resolved_output.is_relative_to(
+        resolved_checkpoint
+    ) or resolved_checkpoint.is_relative_to(resolved_output):
+        raise ValueError("output_dir and checkpoint must use separate directories")
     output.parent.mkdir(parents=True, exist_ok=True)
-    if output.exists() and (output / "FINALIZED").is_file() and not overwrite_output:
-        return output
-    if output.exists() and any(output.iterdir()) and not overwrite_output:
+    reuse = (output / "FINALIZED").is_file() and not overwrite_output
+    if output.exists() and any(output.iterdir()) and not (overwrite_output or reuse):
         raise FileExistsError(
             f"Refusing to overwrite existing output: {output}. Pass "
             "overwrite_output=True to replace it."
         )
     work.mkdir(parents=True, exist_ok=True)
-    if not checkpoint_progress and work.stat().st_dev != output.parent.stat().st_dev:
+    if (
+        not (checkpoint_progress or reuse)
+        and work.stat().st_dev != output.parent.stat().st_dev
+    ):
         raise OSError(
             "work_dir and output_dir must be on the same filesystem for "
             "copy-free publication"
@@ -514,13 +521,15 @@ def streaming_oneshot_from_pretrained(
         shuffle_calibration_samples=shuffle_calibration_samples,
     )
 
-    dataloader = freeze_calibration_inputs(dataloader, work / "inputs")
-    try:
-        sample_batch = next(iter(dataloader))
-    except StopIteration as error:
-        raise ValueError("Streaming PTQ calibration dataset is empty") from error
-
     with ExitStack() as stack:
+        # Checking a published result must leave any unfinished work untouched.
+        inputs = (
+            Path(stack.enter_context(TemporaryDirectory(dir=work)))
+            if reuse
+            else work / "inputs"
+        )
+        dataloader = freeze_calibration_inputs(dataloader, inputs)
+        sample_batch = dataloader[0]
         stack.enter_context(norm_calibration_context(meta_model))
         if moe_calibrate_all_experts:
             stack.enter_context(moe_calibration_context())
@@ -649,8 +658,20 @@ def streaming_oneshot_from_pretrained(
                 f"{sorted(missing)}"
             )
 
-        if finalize_only:
-            if not publish.is_dir():
+        def publication_identity(run_fingerprint):
+            return fingerprint_json(
+                {
+                    "run": run_fingerprint,
+                    "materializer": materializer.identifier,
+                    "all_experts": moe_calibrate_all_experts,
+                    "seed": seed,
+                    "num_samples": num_calibration_samples,
+                    "max_seq_length": max_seq_length,
+                }
+            )
+
+        if finalize_only or reuse:
+            if not reuse and not publish.is_dir():
                 raise FileNotFoundError(
                     f"No completed direct-writer staging directory: {publish}"
                 )
@@ -665,7 +686,7 @@ def streaming_oneshot_from_pretrained(
             )
             run_fingerprint = _initialize_run(
                 checkpoint=checkpoint,
-                artifact_dir=artifact_dir,
+                artifact_dir=None if reuse else artifact_dir,
                 recipe=parsed_recipe,
                 dataset_fingerprint=fingerprint,
                 targets=adapter.targets,
@@ -684,6 +705,9 @@ def streaming_oneshot_from_pretrained(
                 target_groups=target_groups,
                 propagate_error=propagate_error,
             )
+            if reuse:
+                validate_published_output(output, publication_identity(run_fingerprint))
+                return output
             _complete_direct_writer_staging(
                 adapter=adapter,
                 checkpoint=checkpoint,
@@ -742,6 +766,7 @@ def streaming_oneshot_from_pretrained(
             overwrite_output=overwrite_output,
             recipe_yaml=parsed_recipe.yaml(),
             expected_run_fingerprint=run_fingerprint,
+            request_fingerprint=publication_identity(run_fingerprint),
         )
         _cleanup_successful_work_dir(work)
         return result

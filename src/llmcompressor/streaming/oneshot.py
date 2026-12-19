@@ -18,12 +18,23 @@ from llmcompressor.recipe import Recipe
 from llmcompressor.utils.dev import resolve_execution_device
 
 from ._cleanup import cleanup_successful_work_dir
+from .artifacts import fingerprint_checkpoint
 from .checkpoint import with_work_directory_lock
 from .collect import collect_calibration_statistics
-from .finalize import finalize_streaming_checkpoint
-from .materialization import StreamingDTypePolicy, WeightMaterializer
+from .execution import (
+    fingerprint_streaming_value,
+    fingerprint_streaming_values,
+    freeze_calibration_inputs,
+    streaming_configuration,
+)
+from .finalize import finalize_streaming_checkpoint, validate_published_output
+from .materialization import (
+    CastWeightMaterializer,
+    StreamingDTypePolicy,
+    WeightMaterializer,
+)
 from .output import build_quantization_config
-from .quantize import quantize_streaming
+from .quantize import _scheme_fingerprint, quantize_streaming
 from .statistics import CandidateStatisticsCache
 
 __all__ = ["streaming_oneshot"]
@@ -91,6 +102,7 @@ def _streaming_oneshot_from_boundaries(
     statistics_cache: CandidateStatisticsCache | None = None,
     candidate_config: Any | None = None,
     prefix_fingerprint: str = "",
+    overwrite_output: bool = False,
 ) -> Path:
     """Run collect, quantize, and finalize with resumable intermediates."""
     work = Path(work_dir).expanduser()
@@ -120,10 +132,61 @@ def _streaming_oneshot_from_boundaries(
     dtype_policy = dtype_policy or StreamingDTypePolicy.for_quantized_modules(
         target_dtype, schemes
     )
-    if output.exists() and (output / "FINALIZED").is_file():
-        logger.info(
-            f"streaming finalize: resume hit, output already complete: {output}"
+    if resolved_output.is_relative_to(
+        resolved_checkpoint
+    ) or resolved_checkpoint.is_relative_to(resolved_output):
+        raise ValueError("output_dir and checkpoint must use separate directories")
+    reuse = (output / "FINALIZED").is_file() and not overwrite_output
+    if output.exists() and any(output.iterdir()) and not (overwrite_output or reuse):
+        raise FileExistsError(f"Refusing to overwrite existing output: {output}")
+    materializer = materializer or CastWeightMaterializer()
+    batches = (
+        calibration_batches() if callable(calibration_batches) else calibration_batches
+    )
+    if reuse:
+        inputs = fingerprint_streaming_values(enumerate(batches))
+    else:
+        # Use the snapshot as boundary zero so one-shot iterators are read once.
+        calibration_batches = freeze_calibration_inputs(
+            batches, work / "inputs", traced=False
         )
+        inputs = calibration_batches.fingerprint
+
+    def callable_name(fn):
+        if fn is None:
+            return None
+        return (
+            getattr(fn, "__module__", type(fn).__module__),
+            getattr(fn, "__qualname__", type(fn).__qualname__),
+        )
+
+    request_fingerprint = fingerprint_streaming_value(
+        {
+            "source": fingerprint_checkpoint(checkpoint).content_fingerprint,
+            "dataset": (dataset_fingerprint, inputs, num_samples, max_seq_length, seed),
+            "recipe": recipe,
+            "targets": tuple(targets),
+            "algorithms": sorted(algorithms),
+            "scheme": _scheme_fingerprint(
+                schemes,
+                use_gptq=use_gptq,
+                blocksize=blocksize,
+                dampening_frac=dampening_frac,
+                pack_to_int8=pack_to_int8,
+            ),
+            "materializer": materializer.manifest_info(
+                target_dtype=target_dtype, dtype_policy=dtype_policy
+            ),
+            "factory": callable_name(model_factory),
+            "model": streaming_configuration((model_args, model_kwargs)),
+            "selector": callable_name(target_module_selector),
+            "forward": callable_name(forward_target),
+            "candidate": candidate_config,
+            "prefix": prefix_fingerprint,
+        }
+    )
+    if reuse:
+        validate_published_output(output, request_fingerprint)
         return output
 
     if device.type == "cuda":
@@ -135,6 +198,7 @@ def _streaming_oneshot_from_boundaries(
         checkpoint=str(checkpoint),
         artifact_dir=str(artifact_dir),
         calibration_batches=calibration_batches,
+        boundary_store=calibration_batches.store,
         targets=targets,
         recipe=recipe,
         dataset_fingerprint=dataset_fingerprint,
@@ -193,6 +257,8 @@ def _streaming_oneshot_from_boundaries(
         materializer=materializer,
         validate_config=validate_config,
         recipe_yaml=_serialize_recipe(recipe),
+        request_fingerprint=request_fingerprint,
+        overwrite_output=overwrite_output,
     )
     logger.info(
         f"streaming finalize: completed in {time.monotonic() - started:.2f}s; "
@@ -297,6 +363,10 @@ def streaming_oneshot(
     compresses weights after the propagation pass. Propagation uses the existing
     streaming execution precision; this option does not add fake-quant QDQ to
     the second pass.
+
+    Reusing a published output requires the same request and replayable
+    calibration inputs. Both frontends re-read batches to verify their content.
+    Use ``overwrite_output=True`` to intentionally replace an old publication.
 
     Set ``finalize_only=True`` to validate and publish completed direct-writer
     shards after a previous normal-mode run failed during finalization.
@@ -403,6 +473,7 @@ def streaming_oneshot(
         checkpoint=checkpoint,
         output_dir=output_dir,
         work_dir=work_dir,
+        overwrite_output=overwrite_output,
         calibration_batches=calibration_batches,
         targets=targets,
         recipe=recipe,
