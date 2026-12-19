@@ -428,6 +428,7 @@ class StreamingCheckpointWriter:
         *,
         run_fingerprint: str,
         coordinator: SingleParticipantCoordinator | None = None,
+        scheme_fingerprint: str | None = None,
     ):
         if not run_fingerprint:
             raise ValueError("run_fingerprint cannot be empty")
@@ -450,14 +451,21 @@ class StreamingCheckpointWriter:
         manifest = self.root / "writer.json"
         if manifest.exists():
             value = json.loads(manifest.read_text(encoding="utf-8"))
-            if value.get("run_fingerprint") != run_fingerprint:
+            if (
+                value.get("run_fingerprint") != run_fingerprint
+                or value.get("scheme_fingerprint") != scheme_fingerprint
+            ):
                 raise ArtifactCompatibilityError(
                     "Checkpoint staging belongs to a different quantization run"
                 )
         else:
             _atomic_json(
                 manifest,
-                {"schema_version": 1, "run_fingerprint": run_fingerprint},
+                {
+                    "schema_version": 1,
+                    "run_fingerprint": run_fingerprint,
+                    "scheme_fingerprint": scheme_fingerprint,
+                },
             )
 
     def transaction(self, transaction_id: str) -> _Transaction:

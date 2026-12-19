@@ -1414,6 +1414,13 @@ forward kwargs, or external optimizer implementations.
 
 ## Output and recovery
 
+For separate collect, quantize and finalize calls, keep one staging directory
+per calibration and quantization scheme. Quantization and standalone publication
+check the source and calibration manifest, per-target metadata, statistics file
+digests and quantization options. This adds a sequential read of the statistics
+files at each check. Use fresh staging for a changed run or for legacy staging
+without a calibration identity. Matching transactions remain reusable.
+
 The normal path uses `checkpoint_progress=False`:
 
 - activation boundaries remain in CPU memory and are consumed batch by batch;

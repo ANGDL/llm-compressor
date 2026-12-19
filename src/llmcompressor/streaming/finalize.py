@@ -16,7 +16,7 @@ from safetensors import safe_open
 from llmcompressor.transformers.utils import RECIPE_FILE_NAME
 
 from ._logging import streaming_logger
-from .artifacts import ArtifactStore, fingerprint_checkpoint
+from .artifacts import ArtifactCompatibilityError, ArtifactStore, fingerprint_checkpoint
 from .materialization import CastWeightMaterializer, WeightMaterializer
 
 __all__ = ["finalize_streaming_checkpoint"]
@@ -261,6 +261,24 @@ def finalize_streaming_checkpoint(
         raise ValueError(
             "Calibration artifacts belong to a different source checkpoint"
         )
+    # Standalone finalize has no caller-supplied run ID. Reconstruct it
+    # independently so swapping either artifacts or staged shards fails closed.
+    writer_path = staging / "writer.json"
+    if writer_path.is_file() or expected_run_fingerprint is None:
+        if not writer_path.is_file():
+            raise ArtifactCompatibilityError("Missing staging writer identity")
+        writer = json.loads(writer_path.read_text(encoding="utf-8"))
+        scheme = writer.get("scheme_fingerprint")
+        if scheme is not None:
+            actual = store.quantization_fingerprint(scheme)
+            if writer.get("run_fingerprint") != actual or (
+                expected_run_fingerprint is not None
+                and expected_run_fingerprint != actual
+            ):
+                raise ArtifactCompatibilityError("Staging belongs to a different run")
+            expected_run_fingerprint = actual
+        elif expected_run_fingerprint is None:
+            raise ArtifactCompatibilityError("Missing staging calibration identity")
     materializer = materializer or CastWeightMaterializer()
     source = materializer.create_source(str(source_dir))
     source_names = set(source.tensor_names())

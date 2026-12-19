@@ -16,6 +16,7 @@ from safetensors.torch import save_file
 from .manifest import (
     StreamingRunManifest,
     TargetStatisticsMetadata,
+    _hash_file,
     fingerprint_json,
 )
 from .validation import validate_manifest_compatibility
@@ -109,6 +110,24 @@ class ArtifactStore:
 
     def load_manifest(self) -> StreamingRunManifest:
         return StreamingRunManifest.from_dict(_read_json(self.manifest_path))
+
+    def quantization_fingerprint(self, scheme_fingerprint: str) -> str:
+        """Bind stage-two transactions to the actual committed calibration data."""
+        manifest = self.load_manifest()
+        identity = manifest.to_dict()
+        identity["source"] = manifest.source.content_fingerprint
+        identity.pop("software")  # Diagnostic only, as in manifest compatibility.
+        targets = []
+        for index in range(len(manifest.sequential.targets)):
+            if not self.is_target_complete(index):
+                raise RuntimeError(f"Calibration target {index} is incomplete")
+            targets.append({
+                "metadata": self.load_target_metadata(index).to_dict(),
+                "statistics": _hash_file(self.target_dir(index) / STATISTICS_FILE),
+            })
+        return fingerprint_json({
+            "manifest": identity, "targets": targets, "scheme": scheme_fingerprint
+        })
 
     def load_ep_token_plan(self, group_index: int) -> dict[str, Any] | None:
         path = self.root / "ep-token-plans" / f"group-{group_index:05d}.json"

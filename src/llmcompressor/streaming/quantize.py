@@ -251,7 +251,7 @@ def quantize_streaming(
         )
     statistics = _statistics_by_module(artifact_store)
     _validate_statistics(schemes, statistics, use_gptq=use_gptq)
-    run_fingerprint = _scheme_fingerprint(
+    scheme_fingerprint = _scheme_fingerprint(
         schemes,
         use_gptq=use_gptq,
         blocksize=blocksize,
@@ -269,9 +269,11 @@ def quantize_streaming(
             f"Quantized weights are absent from checkpoint: {missing_weights}"
         )
 
+    run_fingerprint = artifact_store.quantization_fingerprint(scheme_fingerprint)
     staging = Path(staging_dir)
     writer = StreamingCheckpointWriter(
         staging,
+        scheme_fingerprint=scheme_fingerprint,
         run_fingerprint=run_fingerprint,
         coordinator=SingleParticipantCoordinator(
             staging,
