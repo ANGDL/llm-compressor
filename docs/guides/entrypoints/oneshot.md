@@ -89,7 +89,7 @@ The `oneshot` entrypoint runs three phases:
 | `streaming` | `bool` | `False` | Stream data from a cloud-hosted dataset |
 | `preprocessing_num_workers` | `int \| None` | `None` | Number of workers for dataset preprocessing |
 | `dataloader_num_workers` | `int` | `0` | Number of workers for the DataLoader. Set to 2+ for faster loading if RAM allows |
-| `moe_calibrate_all_experts` | `bool` | `True` | Route all tokens through all experts during calibration. Required for accurate MoE quantization |
+| `moe_calibrate_all_experts` | `bool` | `True` | Route all tokens through all experts during calibration. With GPTQ, targeted experts that receive no routed tokens are still quantized with round-to-nearest, but do not receive GPTQ activation-aware optimization |
 | `min_tokens_per_module` | `float \| None` | `None` | Minimum fraction of tokens a module must receive. Logs a warning if unmet. Mainly relevant for MoE models |
 
 For custom calibration data, apply formatting and tokenization with `Dataset.map()`

@@ -53,6 +53,27 @@ def test_explicit_streaming_batch_setting_keeps_original_compression(setting):
         assert modifier.batched_quantization == setting
 
 
+def test_gptq_uses_rtn_for_target_modules_without_calibration_inputs():
+    calibrated, unobserved = nn.Linear(4, 3), nn.Linear(4, 3)
+    modifier = GPTQModifier()
+    modifier._module_names = {
+        calibrated: "experts.0.proj",
+        unobserved: "experts.1.proj",
+    }
+    modifier._hessians[calibrated] = torch.eye(4)
+    modifier._num_samples[calibrated] = torch.ones((), dtype=torch.int64)
+
+    modifier._add_empty_hessians([calibrated, unobserved])
+    assert modifier._num_samples[unobserved].item() == 0
+    modifier._replace_empty_hessians_with_identity([calibrated, unobserved])
+
+    assert set(modifier._hessians) == {calibrated, unobserved}
+    assert set(modifier._num_samples) == {calibrated, unobserved}
+    torch.testing.assert_close(modifier._hessians[unobserved], torch.eye(4))
+    assert modifier._num_samples[unobserved].item() == 1
+    torch.testing.assert_close(modifier._hessians[calibrated], torch.eye(4))
+
+
 def test_streaming_auto_batch_uses_live_memory_without_a_fixed_stack_limit(monkeypatch):
     modules = [
         nn.Linear(3584, 3072, bias=False, device="meta", dtype=torch.bfloat16)

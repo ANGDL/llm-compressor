@@ -250,7 +250,51 @@ class GPTQModifier(Modifier, QuantizationMixin):
         self.sync_obs_act_stats(modules)
         update_qparams(modules, ACTIVATION_OBS, only_update_onload=not is_src())
         observe(modules, base_name="weight")
+        self._add_empty_hessians(modules)
         self.compress_modules()
+
+    def _add_empty_hessians(self, modules: list[torch.nn.Module]) -> None:
+        """Include unobserved targets so every rank compresses the same modules."""
+        unobserved = [
+            module
+            for module in modules
+            if module in self._module_names and module not in self._num_samples
+        ]
+        for module in unobserved:
+            self._hessians[module] = make_empty_hessian(
+                module, device=get_execution_device(module)
+            )
+            self._num_samples[module] = torch.zeros(
+                (), device=self._hessians[module].device, dtype=torch.int64
+            )
+
+    def _replace_empty_hessians_with_identity(
+        self, modules: list[torch.nn.Module]
+    ) -> None:
+        """Use an identity Hessian so modules unseen globally receive RTN."""
+        unobserved = []
+        modules_by_device: dict[torch.device, list[torch.nn.Module]] = {}
+        for module in modules:
+            num_samples = self._num_samples[module]
+            modules_by_device.setdefault(num_samples.device, []).append(module)
+
+        for device_modules in modules_by_device.values():
+            counts = torch.stack(
+                [self._num_samples[module] for module in device_modules]
+            )
+            empty_indices = (counts == 0).nonzero().flatten().tolist()
+            for index in empty_indices:
+                module = device_modules[index]
+                self._hessians[module].diagonal().fill_(1)
+                self._num_samples[module].fill_(1)
+                unobserved.append(module)
+
+        if unobserved:
+            names = [self._module_names[module] for module in unobserved]
+            logger.warning(
+                f"{len(unobserved)} quantized module(s) received no calibration "
+                f"inputs and will use round-to-nearest quantization: {names[:10]}"
+            )
 
     def on_calibration_end(self, state: State, event: Event, **kwargs):
         """
@@ -341,7 +385,9 @@ class GPTQModifier(Modifier, QuantizationMixin):
         """
         ### Not Distributed
         if not is_distributed():
-            self.compress_module_list(list(self._num_samples.keys()))
+            modules = list(self._num_samples.keys())
+            self._replace_empty_hessians_with_identity(modules)
+            self.compress_module_list(modules)
             return
 
         ### Distributed
@@ -358,6 +404,7 @@ class GPTQModifier(Modifier, QuantizationMixin):
         # send hessians to assigned ranks
         self._reduce_hessian_to_target_rank(module_list, module_to_rank)
 
+        self._replace_empty_hessians_with_identity(rank_to_modules[rank])
         self.compress_module_list(rank_to_modules[rank])
 
         # broadcast compressed modules to each rank
