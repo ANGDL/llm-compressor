@@ -41,8 +41,16 @@ allocation with GPTQ. HIGGS selects the ordinary two-dimensional weights as
 mixed precision groups; when `--quantize-engram-wkv` is also enabled, the
 Engram `wkv` projection remains in its dedicated W8A8 FP32-scale group.
 
-示例默认使用稀疏路由；需要让每个专家看到全部 token 时，再添加
+示例默认使用稀疏路由。启用 `--use-gptq-quantization` 后，单设备和 EP
+各 owner 都会对整个校准期间没有收到任何 token 的专家使用 RTN 量化权重。
+空输入前向不算有效观测。要让每个专家看到全部 token，可添加
 `--moe-calibrate-all-experts`。
+
+检查旧的稀疏 GPTQ 产物时，请同时检查 `layers.<层>.ffn.experts.<编号>`
+下的 `w1`、`w2`、`w3`。即使 `.scale` 有限且为正，`.weight` 仍可能整块为零。
+本示例默认的 WNA8 输出将两个有符号 INT4 值打包成一个 INT8 字节，整块字节
+为零即表示该投影全零。若源投影正常，请从源模型重新量化并使用新的
+`--work-dir` 和 `--output-dir`，避免复用旧分组。
 
 模型目录须包含索引引用的全部真实分片。主校准源按多模态数据集处理，默认每条
 记录需要 `image` 和可选的 `caption` 字段；示例会将图像编码成 DeepSeek V4.1

@@ -52,7 +52,7 @@ def make_empty_gptq_statistics(
     device: torch.device | str | None = None,
     count_device: torch.device | str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Create the Hessian and sample counter used by streaming collection."""
+    """Create a Hessian and its sequence counter for calibration."""
     resolved_device = device if device is not None else module.weight.device
     resolved_count_device = (
         count_device if count_device is not None else resolved_device
@@ -76,6 +76,18 @@ def accumulate_hessian(
     hook caller to retain. Linear, Conv1D, and Conv2d inputs are reshaped into
     the common ``[input_features, observations]`` representation first.
     """
+    accumulate_hessian_(inp, module, hessian, num_samples, mask)
+    return hessian, num_samples
+
+
+def accumulate_hessian_(
+    inp: torch.Tensor,
+    module: torch.nn.Module,
+    hessian: torch.Tensor,
+    num_samples: torch.Tensor,
+    mask: torch.Tensor | None = None,
+) -> int:
+    """Update statistics in place and return the number of retained input rows."""
     if mask is not None and isinstance(module, torch.nn.Conv2d):
         raise ValueError("Token masking is not supported for Conv2d modules")
 
@@ -107,7 +119,7 @@ def accumulate_hessian(
     else:
         inp = math.sqrt(2) * inp
         hessian += inp.matmul(inp.t())
-    return hessian, num_samples
+    return inp.shape[1]
 
 
 def prepare_batch(

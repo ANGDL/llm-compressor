@@ -1,11 +1,11 @@
 import pytest
 import torch
-from datasets import Dataset
 from transformers import AutoModelForCausalLM
 
+from datasets import Dataset
 from llmcompressor import oneshot
 from llmcompressor.core import active_session, reset_session
-from llmcompressor.modifiers.gptq import GPTQModifier
+from llmcompressor.modifiers.gptq import GPTQModifier, base
 from llmcompressor.modifiers.gptq.helpers import accumulate_hessian, make_empty_hessian
 
 
@@ -101,6 +101,7 @@ def test_calibrate_module_reads_mask_from_state():
     expected, _ = _accumulate(kept, module)
     torch.testing.assert_close(modifier._hessians[module], expected)
     assert modifier._num_samples[module] == 4
+    assert modifier._num_rows[module] == kept.shape[0]
 
 
 def _calibration_dataset(num_samples, seq_len, num_masked):
@@ -167,3 +168,19 @@ def test_oneshot_loss_mask():
         not torch.equal(weight, prefix_masked[name])
         for name, weight in unmasked.items()
     )
+
+
+@torch.no_grad()
+def test_only_fully_masked_rows_use_rtn(monkeypatch):
+    masked, observed = torch.nn.Linear(4, 3), torch.nn.Linear(4, 3)
+    modifier = GPTQModifier()
+    modifier._module_names = {masked: "masked", observed: "observed"}
+    mask = torch.zeros(1, 3, dtype=torch.bool)
+    monkeypatch.setattr(base, "get_current_loss_mask", lambda: mask)
+    modifier.calibrate_module(masked, (torch.ones(1, 3, 4),), None)
+    mask.fill_(True)
+    modifier.calibrate_module(observed, (torch.zeros(1, 3, 4),), None)
+    modifier._replace_empty_hessians_with_identity([masked, observed])
+    torch.testing.assert_close(modifier._hessians[masked], torch.eye(4))
+    # Real rows with zero activations still use GPTQ's dead-column handling.
+    torch.testing.assert_close(modifier._hessians[observed], torch.zeros(4, 4))

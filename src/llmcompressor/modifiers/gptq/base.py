@@ -28,9 +28,9 @@ from llmcompressor.modifiers import Modifier
 from llmcompressor.modifiers.gptq.gptq_quantize import quantize_weight
 from llmcompressor.modifiers.gptq.helpers import (
     GPTQ_PRECISION,
-    accumulate_hessian,
+    accumulate_hessian_,
     iter_batches,
-    make_empty_hessian,
+    make_empty_gptq_statistics,
     prepare_batch,
     quantization_batch_peak_bytes,
     update_batch_qparams,
@@ -149,6 +149,8 @@ class GPTQModifier(Modifier, QuantizationMixin):
     _num_samples: dict[torch.nn.Module, torch.Tensor] = PrivateAttr(
         default_factory=dict
     )
+    # Sequence counts normalize H. Empty routed calls still count as sequences.
+    _num_rows: dict[torch.nn.Module, int] = PrivateAttr(default_factory=dict)
     _num_compressed_modules: int = PrivateAttr(default=0)
     _rtn_fallback_module_names: list[str] = PrivateAttr(default_factory=list)
 
@@ -253,38 +255,27 @@ class GPTQModifier(Modifier, QuantizationMixin):
         self._add_empty_hessians(modules)
         self.compress_modules()
 
+    def _init_statistics(self, module: torch.nn.Module) -> None:
+        self._hessians[module], self._num_samples[module] = make_empty_gptq_statistics(
+            module, device=get_execution_device(module)
+        )
+        self._num_rows[module] = 0
+
     def _add_empty_hessians(self, modules: list[torch.nn.Module]) -> None:
-        """Include unobserved targets so every rank compresses the same modules."""
-        unobserved = [
-            module
-            for module in modules
-            if module in self._module_names and module not in self._num_samples
-        ]
-        for module in unobserved:
-            self._hessians[module] = make_empty_hessian(
-                module, device=get_execution_device(module)
-            )
-            self._num_samples[module] = torch.zeros(
-                (), device=self._hessians[module].device, dtype=torch.int64
-            )
+        """Include eligible targets whose forward hook never ran."""
+        for module in modules:
+            if module not in self._num_samples and self._is_calibrated(module):
+                self._init_statistics(module)
 
     def _replace_empty_hessians_with_identity(
         self, modules: list[torch.nn.Module]
     ) -> None:
-        """Use an identity Hessian so modules unseen globally receive RTN."""
+        """Use RTN only when no input rows contributed to the Hessian."""
         unobserved = []
-        modules_by_device: dict[torch.device, list[torch.nn.Module]] = {}
         for module in modules:
-            num_samples = self._num_samples[module]
-            modules_by_device.setdefault(num_samples.device, []).append(module)
-
-        for device_modules in modules_by_device.values():
-            counts = torch.stack(
-                [self._num_samples[module] for module in device_modules]
-            )
-            empty_indices = (counts == 0).nonzero().flatten().tolist()
-            for index in empty_indices:
-                module = device_modules[index]
+            # Precomputed Hessians supplied without routing metadata retain
+            # their original statistics.
+            if self._num_rows.pop(module, None) == 0:
                 self._hessians[module].diagonal().fill_(1)
                 self._num_samples[module].fill_(1)
                 unobserved.append(module)
@@ -362,16 +353,10 @@ class GPTQModifier(Modifier, QuantizationMixin):
         # Assume that first argument is the input
         inp = args[0]
 
-        # Initialize hessian if not present
         if module not in self._num_samples:
-            self._hessians[module] = make_empty_hessian(
-                module, device=get_execution_device(module)
-            )
-            self._num_samples[module] = torch.zeros(
-                tuple(), device=get_execution_device(module)
-            )
+            self._init_statistics(module)
 
-        self._hessians[module], self._num_samples[module] = accumulate_hessian(
+        self._num_rows[module] += accumulate_hessian_(
             inp,
             module,
             self._hessians[module],
@@ -385,18 +370,17 @@ class GPTQModifier(Modifier, QuantizationMixin):
         """
         ### Not Distributed
         if not is_distributed():
-            modules = list(self._num_samples.keys())
-            self._replace_empty_hessians_with_identity(modules)
-            self.compress_module_list(modules)
+            self.compress_module_list(list(self._num_samples))
             return
 
         ### Distributed
         rank = dist.get_rank()
         world_size = dist.get_world_size()
 
-        # Assign modules to ranks
+        # Break equal-width ties identically even when ranks routed different
+        # experts first. Reductions and broadcasts must use the same order.
         module_list, rank_to_modules, module_to_rank = greedy_bin_packing(
-            list(self._hessians.keys()),
+            sorted(self._hessians, key=self._module_names.__getitem__),
             world_size,
             item_weight_fn=lambda mod: self._hessians[mod].shape[0],
         )
@@ -404,7 +388,6 @@ class GPTQModifier(Modifier, QuantizationMixin):
         # send hessians to assigned ranks
         self._reduce_hessian_to_target_rank(module_list, module_to_rank)
 
-        self._replace_empty_hessians_with_identity(rank_to_modules[rank])
         self.compress_module_list(rank_to_modules[rank])
 
         # broadcast compressed modules to each rank
@@ -416,6 +399,8 @@ class GPTQModifier(Modifier, QuantizationMixin):
         *,
         batch_size_cap: int | None = None,
     ):
+        # Both the sequential lifecycle and streaming owner updates enter here.
+        self._replace_empty_hessians_with_identity(module_list)
         for batch in iter_batches(
             module_list,
             self.batched_quantization,
@@ -501,7 +486,16 @@ class GPTQModifier(Modifier, QuantizationMixin):
 
     def _reduce_hessian_to_target_rank(self, module_list, module_to_rank):
         rank = dist.get_rank()
-        pending_comms = []
+        if not module_list:
+            return
+        # One collective for row counts, independent of the sequence counts
+        # used for normalization. Avoid a device synchronization per expert.
+        rows = torch.tensor(
+            [self._num_rows[module] for module in module_list],
+            dtype=torch.int64,
+            device=self._hessians[module_list[0]].device,
+        )
+        pending_comms = [dist.all_reduce(rows, async_op=True)]
         for module in module_list:
             target_rank = module_to_rank[module]
             pending_comms.append(
@@ -524,6 +518,11 @@ class GPTQModifier(Modifier, QuantizationMixin):
                 self._hessians.pop(module, None)
                 self._num_samples.pop(module, None)
         wait_for_comms(pending_comms)
+        self._num_rows = {
+            module: count
+            for module, count in zip(module_list, rows.tolist())
+            if module_to_rank[module] == rank
+        }
 
     def _log_rtn_fallback_summary(self):
         """Log a summary when modules used RTN because GPTQ failed."""
@@ -564,6 +563,7 @@ class GPTQModifier(Modifier, QuantizationMixin):
 
         self._hessians = dict()
         self._num_samples = dict()
+        self._num_rows.clear()
         self._num_compressed_modules = 0
         self._rtn_fallback_module_names = []
 

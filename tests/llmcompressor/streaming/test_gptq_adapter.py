@@ -53,25 +53,52 @@ def test_explicit_streaming_batch_setting_keeps_original_compression(setting):
         assert modifier.batched_quantization == setting
 
 
-def test_gptq_uses_rtn_for_target_modules_without_calibration_inputs():
-    calibrated, unobserved = nn.Linear(4, 3), nn.Linear(4, 3)
-    modifier = GPTQModifier()
-    modifier._module_names = {
-        calibrated: "experts.0.proj",
-        unobserved: "experts.1.proj",
-    }
-    modifier._hessians[calibrated] = torch.eye(4)
-    modifier._num_samples[calibrated] = torch.ones((), dtype=torch.int64)
-
-    modifier._add_empty_hessians([calibrated, unobserved])
-    assert modifier._num_samples[unobserved].item() == 0
-    modifier._replace_empty_hessians_with_identity([calibrated, unobserved])
-
-    assert set(modifier._hessians) == {calibrated, unobserved}
-    assert set(modifier._num_samples) == {calibrated, unobserved}
-    torch.testing.assert_close(modifier._hessians[unobserved], torch.eye(4))
-    assert modifier._num_samples[unobserved].item() == 1
-    torch.testing.assert_close(modifier._hessians[calibrated], torch.eye(4))
+@pytest.mark.parametrize("owner_local", [False, True])
+@torch.no_grad()
+def test_gptq_preserves_unrouted_weights_and_mixed_batches(owner_local):
+    model = nn.ModuleList([nn.Linear(4, 3, bias=False) for _ in range(3)])
+    active, empty, skipped = model
+    original = [module.weight.clone() for module in model]
+    with create_session() as session:
+        session.state.layerwise_calibration = True
+        session.initialize(
+            model=model,
+            recipe=[GPTQModifier(scheme="W8A8", actorder=None, batched_quantization=3)],
+            start=-1,
+            copy_data=False,
+        )
+        modifier = session.lifecycle.recipe.modifiers[0]
+        adapter = get_modifier_memory_adapter(modifier)
+        with modifier_calibration_context([modifier]):
+            LifecycleCallbacks.calibration_start()
+            modifier.start_layerwise_calibration(model, list(model))
+            with DisableQuantization(model):
+                with calibration_batch_context((0, 0)):
+                    active(torch.empty(0, 4))
+                    empty(torch.empty(0, 4))
+                # One live input column. The other columns must still receive
+                # normal GPTQ dead-column handling, even after empty calls.
+                active(torch.tensor([[1.0, 0.0, 0.0, 0.0]]))
+            assert modifier._num_samples[active].item() == 3
+            assert modifier._num_samples[empty].item() == 2
+            assert modifier._num_rows == {active: 1, empty: 0}
+            if owner_local:
+                adapter.update_owner(torch.device("cpu"), list(model))
+            else:
+                LifecycleCallbacks.sequential_epoch_end(dict(model.named_modules()))
+            assert not modifier._num_rows
+            assert not modifier._hessians
+            assert not modifier._num_samples
+            assert active.weight[:, 1:].count_nonzero() == 0
+            for module, weight in zip((empty, skipped), original[1:]):
+                scale = module.weight_scale
+                assert torch.isfinite(scale).all() and (scale > 0).all()
+                expected = (weight / scale).round().clamp(-128, 127) * scale
+                torch.testing.assert_close(module.weight, expected)
+                assert module.weight.count_nonzero() > 0
+            modifier.end_layerwise_calibration(list(model))
+            LifecycleCallbacks.calibration_end()
+        session.finalize()
 
 
 def test_streaming_auto_batch_uses_live_memory_without_a_fixed_stack_limit(monkeypatch):

@@ -1258,6 +1258,18 @@ experts can be active. Treating `moe_calibrate_all_experts=False` as a memory or
 I/O optimization is therefore unsafe; it only changes the routing semantics for
 experts with no selected tokens.
 
+With sparse routing, a traced expert may run with zero rows. For pretrained
+`streaming_oneshot` with `GPTQModifier`, both serial and owner-local updates
+use round-to-nearest (RTN) for targeted weights that received no input rows
+during calibration. A single nonempty batch keeps the expert on the usual GPTQ
+path. The number of forward calls alone cannot establish routing coverage.
+
+When checking older sparse GPTQ exports, inspect the expert weights alongside
+their scales. A projection can have finite positive scales and still be entirely
+zero. Compare suspicious projections with the source checkpoint. To regenerate
+an affected export, start from the source with fresh work and output directories
+so completed groups from the old run cannot be reused.
+
 ### Kimi K3 WNA8 with Expert Parallelism
 
 ```bash

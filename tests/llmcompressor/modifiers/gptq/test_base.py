@@ -284,3 +284,26 @@ def test_estimate_sequential_memory_unknown_by_default():
             return True
 
     assert DataFreeModifier().estimate_sequential_memory(linear, 64) == (0, 0)
+
+
+def test_gptq_skips_activation_only_targets_when_filling_missing_statistics():
+    model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+    modifier = GPTQModifier(
+        config_groups={
+            "weight": QuantizationScheme(
+                targets=["0"], weights=QuantizationArgs(strategy="channel")
+            ),
+            "activation": QuantizationScheme(
+                targets=["1"],
+                input_activations=QuantizationArgs(strategy="token", dynamic=True),
+            ),
+        }
+    )
+    state = State(model=model)
+    modifier.on_initialize(state)
+    modifier.on_calibration_start(state, None)
+    model(torch.randn(3, 4))
+    modifier.on_sequential_epoch_end(state, None, dict(model.named_modules()))
+    assert modifier._num_compressed_modules == 1
+    assert not hasattr(model[1], "weight_scale")
+    modifier.on_calibration_end(state, None)

@@ -1400,6 +1400,64 @@ def test_streaming_grouped_gptq_covers_native_dspark(tmp_path, monkeypatch, ep_s
     assert ModelConfig.from_pretrained(output).text_config.n_mtp_layers == 3
 
 
+@pytest.mark.parametrize("owner_local", [False, True])
+def test_streaming_gptq_unrouted_expert_int4(tmp_path, monkeypatch, owner_local):
+    """Check the packed payload as well as scales for a never-routed expert."""
+    from llmcompressor.streaming.admission import DeviceMemoryBudget
+    from llmcompressor.utils.int4_packing import pack_int4_to_int8
+
+    config = tiny_config()
+    checkpoint = tmp_path / "source"
+    tensors = write_checkpoint(checkpoint, config)
+    # Select only experts 0 and 1 in layer 0, regardless of the inputs.
+    tensors["layers.0.ffn.gate.weight"].zero_()
+    tensors["layers.0.ffn.gate.bias"].copy_(torch.tensor([1.0, 1.0, -1.0, -1.0]))
+    save_file(tensors, checkpoint / "model.safetensors")
+    groups, ignored = EXAMPLE._schemes(
+        "wna8", scale_dtype=torch.float32, use_imatrix=True
+    )
+    devices = None
+    if owner_local:
+        devices = ("cpu:0", "cpu:1")
+        monkeypatch.setattr(
+            "llmcompressor.streaming.pretrained.resolve_expert_parallel_devices",
+            lambda _devices, _primary: tuple(map(torch.device, devices)),
+        )
+        monkeypatch.setattr(
+            "llmcompressor.streaming.pipeline.DeviceMemoryBudget",
+            lambda: DeviceMemoryBudget(available_bytes=2**30),
+        )
+    output = streaming_oneshot(
+        model=checkpoint,
+        model_config=config,
+        model_factory=DeepseekV41NativeForCausalLM,
+        dataset=DataLoader([{"input_ids": torch.arange(1, 9)}] * 2, batch_size=1),
+        dataset_fingerprint="unrouted-expert",
+        recipe=[GPTQModifier(config_groups=groups, ignore=ignored)],
+        output_dir=tmp_path / "output",
+        work_dir=tmp_path / "work",
+        num_calibration_samples=2,
+        max_seq_length=8,
+        target_dtype=torch.float32,
+        device="cpu",
+        expert_parallel_devices=devices,
+        moe_calibrate_all_experts=False,
+        materializer=DeepSeekV41WeightMaterializer(),
+        pack_to_int8=True,
+    )
+    index = json.loads((output / "model.safetensors.index.json").read_text())
+    for projection in ("w1", "w2", "w3"):
+        name = f"layers.0.ffn.experts.2.{projection}"
+        weight = name + ".weight"
+        scale = name + ".scale"
+        packed = load_file(output / index["weight_map"][weight])[weight]
+        scales = load_file(output / index["weight_map"][scale])[scale]
+        assert torch.isfinite(scales).all() and (scales > 0).all()
+        expected = (tensors[weight] / scales).round().clamp(-8, 7).to(torch.int8)
+        assert packed.count_nonzero() > 0
+        assert torch.equal(packed, pack_int4_to_int8(expected))
+
+
 def test_streaming_ep_admits_all_owners_before_preparing_experts(tmp_path, monkeypatch):
     from llmcompressor.streaming.admission import DeviceMemoryBudget, DeviceMemoryError
     from llmcompressor.streaming.loading import SubgraphWeightSession

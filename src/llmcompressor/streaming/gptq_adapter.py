@@ -114,6 +114,7 @@ class GPTQStreamingMemoryAdapter(QuantizationWindowAdapter):
             ACTIVATION_OBS,
             only_update_onload=not is_src(),
         )
+        self.modifier._add_empty_hessians(modules)
         qparams = perf_counter()
         batch_size_cap = None
         if self.modifier.batched_quantization == "auto":
@@ -193,6 +194,7 @@ class GPTQStreamingMemoryAdapter(QuantizationWindowAdapter):
             for module in modules:
                 self.modifier._hessians.pop(module, None)
                 self.modifier._num_samples.pop(module, None)
+                self.modifier._num_rows.pop(module, None)
 
     @contextmanager
     def calibration_context(self):

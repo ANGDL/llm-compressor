@@ -1310,6 +1310,7 @@ def test_failed_expert_window_releases_its_own_hessians_and_hooks():
                     raise RuntimeError("injected failure")
             assert modifier._calibration_hooks == other_hooks
             assert not any(module in modifier._hessians for module in failed_modules)
+            assert not any(module in modifier._num_rows for module in failed_modules)
             assert all(
                 module in modifier._hessians
                 for module in other_modules
