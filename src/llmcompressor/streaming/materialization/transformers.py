@@ -197,6 +197,16 @@ class TransformersWeightMaterializer(WeightMaterializer):
                     meta_state,
                 )
             if renamed_name not in meta_state:
+                direct_name, _ = rename_source_key(
+                    original_name,
+                    renamings,
+                    [],
+                    base_model_prefix,
+                    meta_state,
+                )
+                if direct_name in meta_state:
+                    renamed_name, source_pattern = direct_name, None
+            if renamed_name not in meta_state:
                 renamed_name = original_name
                 source_pattern = None
 

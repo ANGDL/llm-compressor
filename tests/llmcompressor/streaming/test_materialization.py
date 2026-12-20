@@ -723,6 +723,47 @@ def test_transformers_renaming_includes_new_quantization_parameters(tmp_path):
         assert materializer.prepare_output_tensors(name, tensor)[expected] is tensor
 
 
+def test_transformers_materializer_retries_renaming_for_linearized_targets(tmp_path):
+    class LinearizedModel(torch.nn.Module):
+        base_model_prefix = ""
+
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.language_model = torch.nn.Module()
+            self.model.language_model.layers = torch.nn.ModuleList(
+                [torch.nn.Linear(2, 2, bias=False)]
+            )
+
+    with torch.device("meta"):
+        model = LinearizedModel()
+
+    path = tmp_path / "model.safetensors"
+    save_file({"model.layers.0.weight": torch.eye(2)}, path)
+    materializer = TransformersWeightMaterializer(
+        CastWeightMaterializer(),
+        model,
+        [
+            WeightRenaming(
+                r"^model\.layers\.",
+                "model.language_model.layers.",
+            ),
+            WeightConverter(
+                source_patterns="model.language_model.layers.*.weight",
+                target_patterns="model.language_model.layers.*.fused",
+                operations=[Concatenate(dim=0)],
+            ),
+        ],
+    )
+
+    source = materializer.create_source(str(path))
+
+    assert source.tensor_names() == ("model.language_model.layers.0.weight",)
+    assert materializer.output_tensor_names(
+        "model.language_model.layers.0.weight"
+    ) == ("model.layers.0.weight",)
+
+
 def test_transformers_materializer_restores_checkpoint_names_on_output(tmp_path):
     class ConvertedModel(torch.nn.Module):
         base_model_prefix = ""

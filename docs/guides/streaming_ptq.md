@@ -58,6 +58,30 @@ a CUDA invocation in `auto` mode, the dispatch bridge warns once for that
 operator and parameter combination before retaining the internal fallback.
 This reports scalar search options without reading tensor contents.
 
+### Qwen3-Omni Thinking checkpoints
+
+`examples/streaming_oneshot/qwen3_omni_w8a8.py` supports Qwen3-Omni Thinking
+checkpoints whose text MoE weights are stored as 2D per-expert tensors such as
+`thinker.model.layers.<layer>.mlp.experts.<expert>.up_proj.weight`. Streaming
+linearizes the meta model before tracing. Its Transformers materializer first
+tries the registered fused-MoE conversion and then retries the registered
+renaming-only path when the fused target is absent from the linearized model.
+This preserves the checkpoint names for publication while loading the tensors
+into `thinker.model.language_model.layers.*`.
+
+Use `--batch-size 1` for Qwen3-Omni image calibration. Each calibration batch
+then retains the processor's multimodal tensors, including `pixel_values` and
+`image_grid_thw`, while streaming replays the same input structure through the
+traced plan. A single traced plan still requires a stable optional-input
+structure across its batches, so image calibration data should consistently
+produce the multimodal processor fields.
+
+The example currently covers single-device streaming PTQ. Owner-local expert
+parallel execution is available through the general pretrained streaming API,
+but this Qwen3-Omni example does not expose or validate an expert-parallel
+configuration. End-to-end deployment validation for a quantized Qwen3-Omni
+Thinking checkpoint remains pending.
+
 The DeepSeek-V4.1, GLM-5.3-Flash, and Qwen3.8/Qwen4 streaming examples install
 `ImatrixFallbackStats` around `streaming_oneshot`. The quantization modifier
 registers the current sequential group's full module names before observers
