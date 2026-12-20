@@ -119,8 +119,7 @@ if args.use_float32_scale_dtype:
 
 recipe = [
     GPTQModifier(
-        targets="Linear",
-        scheme=scheme,
+        config_groups={"group_0": scheme},
         ignore=[
             "re:.*lm_head",
             "re:visual.*",
