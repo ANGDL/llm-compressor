@@ -6,6 +6,7 @@ from io import BytesIO
 from pathlib import Path
 
 import torch
+from compressed_tensors.quantization import preset_name_to_scheme
 from datasets import Dataset, load_dataset
 from qwen_vl_utils import process_vision_info
 from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
@@ -40,6 +41,11 @@ parser.add_argument("--output-dir")
 parser.add_argument("--dataset-id", default="lmms-lab/flickr30k")
 parser.add_argument("--num-calibration-samples", type=int, default=128)
 parser.add_argument("--max-sequence-length", type=int, default=4096)
+parser.add_argument(
+    "--use-float32-scale-dtype",
+    action="store_true",
+    help="Store weight quantization scales as float32 for native-kernel compatibility.",
+)
 args = parser.parse_args()
 if args.num_calibration_samples < 1 or args.max_sequence_length < 1:
     parser.error("calibration samples and sequence length must be positive")
@@ -105,10 +111,14 @@ def data_collator(batch):
     return {key: torch.tensor(value) for key, value in batch[0].items()}
 
 
+scheme = preset_name_to_scheme("W8A8", ["Linear"])
+if args.use_float32_scale_dtype:
+    scheme.weights.scale_dtype = torch.float32
+
 recipe = [
     GPTQModifier(
         targets="Linear",
-        scheme="W8A8",
+        scheme=scheme,
         ignore=["re:.*lm_head", "re:visual.*", "re:model.visual.*"],
     ),
 ]
