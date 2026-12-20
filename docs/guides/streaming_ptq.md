@@ -78,12 +78,34 @@ shorter key separately. If multiple fallback keys compete for an otherwise
 unmapped parameter, streaming reports the target and candidate keys before
 loading weights.
 
-Use `--batch-size 1` for Qwen3-Omni image calibration. Each calibration batch
-then retains the processor's multimodal tensors, including `pixel_values` and
-`image_grid_thw`, while streaming replays the same input structure through the
-traced plan. A single traced plan still requires a stable optional-input
-structure across its batches, so image calibration data should consistently
-produce the multimodal processor fields.
+To calibrate with both images and text, pass the sources together and use
+`--batch-size 1`. For example, pair Flickr30k captions with local chat records.
+
+```bash
+python examples/streaming_oneshot/qwen3_omni_w8a8.py \
+    --model-id /models/Qwen3-Omni-30B-A3B-Thinking \
+    --output-dir ./qwen3-omni-w8a8 \
+    --dataset-id lmms-lab/flickr30k ./calibration.jsonl \
+    --dataset-split test train \
+    --num-calibration-samples 256 --max-sequence-length 2048 --batch-size 1
+```
+
+The example pairs each image row with a text-only row in one conversation.
+It puts supplementary system instructions first and appends the other text
+turns after the image conversation. This keeps `pixel_values` and
+`image_grid_thw` present in every batch of a single traced plan. The text
+shares the image context and sequence length budget. Increase
+`--max-sequence-length` if truncation removes image tokens or cuts off the
+supplementary text.
+
+`--num-calibration-samples` limits conversations. With enough data, the
+command above uses 256 image rows and 256 text rows. The example alternates
+sources within each modality and cycles the shorter list until the longer
+one is exhausted. It also separates rows with empty or missing images in a
+mixed source. Image-only runs need no supplementary text. Text-only runs
+can use larger batches. For image rows, supply `image` or `images` with a
+`caption`, a `text` prompt, or chat `messages` containing one image placeholder
+per image. Text-only JSONL rows can contain `text` or `messages`.
 
 The example currently covers single-device streaming PTQ. Owner-local expert
 parallel execution is available through the general pretrained streaming API,
