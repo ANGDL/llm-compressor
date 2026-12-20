@@ -69,6 +69,15 @@ renaming-only path when the fused target is absent from the linearized model.
 This preserves the checkpoint names for publication while loading the tensors
 into `thinker.model.language_model.layers.*`.
 
+The renaming-only fallback applies only when a converter matched and its
+target is missing. Existing mappings take precedence across the entire
+checkpoint. For example, if both `model.layers.0.mlp.experts.0.up_proj.weight`
+and `layers.0.mlp.experts.0.up_proj.weight` are present and the model expects
+the prefixed key, streaming loads the prefixed weight and preserves the
+shorter key separately. If multiple fallback keys compete for an otherwise
+unmapped parameter, streaming reports the target and candidate keys before
+loading weights.
+
 Use `--batch-size 1` for Qwen3-Omni image calibration. Each calibration batch
 then retains the processor's multimodal tensors, including `pixel_values` and
 `image_grid_thw`, while streaming replays the same input structure through the

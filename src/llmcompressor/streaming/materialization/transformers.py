@@ -171,15 +171,14 @@ class TransformersWeightMaterializer(WeightMaterializer):
         }
         meta_state = self.model.state_dict()
         base_model_prefix = getattr(self.model, "base_model_prefix", None)
-        pending: dict[str, dict[str, Any]] = {}
-        primary_names = []
-
         source_names = list(source.tensor_names())
         if dot_natural_key is not None:
             source_names.sort(key=dot_natural_key)
         else:  # pragma: no cover - Transformers < 5 fallback
             source_names.sort()
 
+        resolved: dict[str, tuple[str, str | None]] = {}
+        fallbacks: dict[str, list[str]] = {}
         for original_name in source_names:
             renamed_name, source_pattern = rename_source_key(
                 original_name,
@@ -196,7 +195,7 @@ class TransformersWeightMaterializer(WeightMaterializer):
                     base_model_prefix,
                     meta_state,
                 )
-            if renamed_name not in meta_state:
+            if renamed_name not in meta_state and source_pattern is not None:
                 direct_name, _ = rename_source_key(
                     original_name,
                     renamings,
@@ -205,11 +204,28 @@ class TransformersWeightMaterializer(WeightMaterializer):
                     meta_state,
                 )
                 if direct_name in meta_state:
-                    renamed_name, source_pattern = direct_name, None
+                    fallbacks.setdefault(direct_name, []).append(original_name)
             if renamed_name not in meta_state:
                 renamed_name = original_name
                 source_pattern = None
+            resolved[original_name] = renamed_name, source_pattern
 
+        # A linearized expert can have both prefixed and unprefixed keys.
+        # Reserve all existing mappings before accepting any fallback, even
+        # when the fallback source sorts before the exact key.
+        if fallbacks:
+            for target, _ in resolved.values():
+                fallbacks.pop(target, None)
+            for target, origins in fallbacks.items():
+                if len(origins) != 1:
+                    raise ValueError(
+                        f"Ambiguous checkpoint fallback for {target!r}: {origins!r}"
+                    )
+                resolved[origins[0]] = target, None
+
+        pending: dict[str, dict[str, Any]] = {}
+        primary_names = []
+        for original_name, (renamed_name, source_pattern) in resolved.items():
             converter = (
                 pattern_to_converter[source_pattern]
                 if source_pattern is not None

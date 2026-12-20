@@ -762,6 +762,76 @@ def test_transformers_materializer_retries_renaming_for_linearized_targets(tmp_p
     assert materializer.output_tensor_names(
         "model.language_model.layers.0.weight"
     ) == ("model.layers.0.weight",)
+    assert materializer.output_tensor_names(
+        "model.language_model.layers.0.weight_scale"
+    ) == ("model.layers.0.weight_scale",)
+
+
+@pytest.mark.parametrize("has_exact_key", [False, True])
+def test_linearized_fallback_preserves_prefixed_weights(tmp_path, has_exact_key):
+    with torch.device("meta"):
+        model = torch.nn.Module()
+        model.base_model_prefix = "model"
+        model.model = torch.nn.Module()
+        model.model.experts = torch.nn.ModuleList(
+            [torch.nn.Linear(2, 2, bias=False)]
+        )
+
+    short = "experts.0.weight"
+    exact = f"model.{short}"
+    tensors = {short: torch.eye(2)}
+    if has_exact_key:
+        tensors[exact] = torch.full((2, 2), 3.0)
+    path = tmp_path / "model.safetensors"
+    save_file(tensors, path)
+    materializer = TransformersWeightMaterializer(
+        CastWeightMaterializer(),
+        model,
+        [
+            WeightConverter(
+                source_patterns="experts.*.weight",
+                target_patterns="experts.fused",
+                operations=[Concatenate(dim=0)],
+            )
+        ],
+    )
+    source = materializer.create_source(str(path))
+    assert source.tensor_names() == ((short, exact) if has_exact_key else (exact,))
+    values = materialize_weights(
+        source, source.tensor_names(), materializer, target_dtype=torch.float32
+    )
+    origin = exact if has_exact_key else short
+    assert torch.equal(values[exact], tensors[origin])
+    assert materializer.output_tensor_names(exact) == (origin,)
+    assert materializer.output_tensor_names(f"{exact}_scale") == (f"{origin}_scale",)
+    if has_exact_key:
+        assert torch.equal(values[short], tensors[short])
+        assert materializer.output_tensor_names(short) == (short,)
+
+
+def test_linearized_fallback_rejects_ambiguous_sources(tmp_path):
+    with torch.device("meta"):
+        model = torch.nn.Module()
+        model.experts = torch.nn.ModuleList([torch.nn.Linear(2, 2, bias=False)])
+
+    path = tmp_path / "model.safetensors"
+    save_file({"a.0.weight": torch.eye(2), "b.0.weight": torch.ones(2, 2)}, path)
+    materializer = TransformersWeightMaterializer(
+        CastWeightMaterializer(),
+        model,
+        [
+            WeightRenaming(r"^[ab]\.", "experts."),
+            WeightConverter(
+                source_patterns="experts.*.weight",
+                target_patterns="experts.fused",
+                operations=[Concatenate(dim=0)],
+            ),
+        ],
+    )
+    with pytest.raises(ValueError, match="Ambiguous") as exc:
+        materializer.create_source(str(path))
+    for name in ("experts.0.weight", "a.0.weight", "b.0.weight"):
+        assert name in str(exc.value)
 
 
 def test_transformers_materializer_restores_checkpoint_names_on_output(tmp_path):
