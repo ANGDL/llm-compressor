@@ -1,5 +1,4 @@
 import importlib.util
-import runpy
 import sys
 import types
 from pathlib import Path
@@ -45,17 +44,6 @@ class RecordingProcessor:
             "attention_mask": [[1, 1]],
             "pixel_values": [[[1.0, 2.0]]],
         }
-
-
-def test_legacy_w8a8_cli_uses_current_entry_point(monkeypatch):
-    legacy = SCRIPT.with_name("qwen38_flash_next_w8a8.py")
-    monkeypatch.syspath_prepend(str(legacy.parent))
-    import qwen38_flash_next_wna8
-
-    main = Mock()
-    monkeypatch.setattr(qwen38_flash_next_wna8, "main", main)
-    runpy.run_path(str(legacy), run_name="__main__")
-    main.assert_called_once_with()
 
 
 def test_qwen38_preprocess_uses_unified_multimodal_messages(monkeypatch):

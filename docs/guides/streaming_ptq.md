@@ -65,10 +65,9 @@ and `--quant-mode wna8` use dynamic, symmetric INT8 activations per token.
 In mixed mode this applies to both the INT4 expert group and the INT8 group.
 
 For Qwen3.8 Flash Next, use `examples/streaming_oneshot/qwen38_flash_next_wna8.py`.
-The previous `qwen38_flash_next_w8a8.py` command runs the same implementation
-with the same arguments. Both entry points default to W8A8 and accept
-`--w4a8` for mixed precision. Both restore the source tokenizer files after
-saving the processor.
+The script defaults to W8A8. Pass `--w4a8` to quantize routed experts with
+INT4 weights while keeping the other quantized projections at W8A8.
+The script restores the source tokenizer files after saving the processor.
 
 ### Qwen3-Omni Thinking checkpoints
 
