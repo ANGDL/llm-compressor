@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from contextlib import contextmanager
+from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
@@ -15,18 +16,15 @@ from transformers import AutoModelForCausalLM, Qwen3Config, Qwen3ForCausalLM
 
 from llmcompressor import oneshot
 from llmcompressor.modifiers.gptq import GPTQModifier
-from llmcompressor.modifiers.pruning import (
-    SparseGPTModifier,
-    WandaPruningModifier,
-)
 from llmcompressor.modifiers.quantization import QuantizationModifier
+from llmcompressor.modifiers.quantization.quantization.mixin import QuantizationMixin
 from llmcompressor.modifiers.transform import AWQModifier, SmoothQuantModifier
-from llmcompressor.modifiers.transform.imatrix import IMatrixGatherer
 from llmcompressor.pipelines.sequential.helpers import Subgraph
 from llmcompressor.recipe import Recipe
 from llmcompressor.streaming import (
     ArtifactCompatibilityError,
     CastWeightMaterializer,
+    InMemoryBoundaryActivationStore,
     streaming_oneshot,
 )
 from llmcompressor.streaming._logging import streaming_logger
@@ -36,14 +34,111 @@ from llmcompressor.streaming.loading import (
 )
 from llmcompressor.streaming.output import prepare_quantized_tensor_for_save
 from llmcompressor.streaming.pipeline import (
+    _async_h2d_enabled,
+    _boundary_token_count,
     _can_reuse_calibration_outputs,
     _debug_boundary,
     _debug_value_summary,
     _empty_device_cache,
     _initialize_run,
+    _iter_execution_batches,
+    _reusable_runtime_workspace,
     _stage_logger,
     _write_loaded_target_direct,
 )
+
+
+def test_reusable_runtime_workspace_excludes_boundary_and_transfer():
+    assert (
+        _reusable_runtime_workspace(
+            1_000,
+            capacity=10,
+            transfer_bytes_per_token=3,
+            boundary_bytes_per_token=7,
+            extra_bytes=200,
+        )
+        == 1_100
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, True), ("1", True), ("true", True), ("0", False), ("off", False)],
+)
+def test_async_h2d_env_switch(monkeypatch, value, expected):
+    if value is None:
+        monkeypatch.delenv("LLMCOMPRESSOR_STREAMING_ASYNC_H2D", raising=False)
+    else:
+        monkeypatch.setenv("LLMCOMPRESSOR_STREAMING_ASYNC_H2D", value)
+    assert _async_h2d_enabled() is expected
+
+
+@pytest.mark.parametrize(
+    "capacity,input_bytes_capacity,expected",
+    [
+        (None, None, [(0,), (1,), (2,)]),
+        (7, None, [(0, 1), (2,)]),
+        (7, 256, [(0,), (1,), (2,)]),
+        (None, 256, [(0,), (1,), (2,)]),
+    ],
+)
+def test_execution_batches_keep_pipeline_boundaries_and_limit_device_loading(
+    capacity, input_bytes_capacity, expected,
+):
+    class Boundaries:
+        def __init__(self):
+            self.loads = []
+
+        def get(self, _boundary, index, *, device):
+            return {
+                "hidden_states": torch.empty(1, [3, 4, 5][index], 8, device=device),
+                "cache": torch.empty(1, 8, device=device),
+            }
+
+        def get_for_execution(self, _boundary, index, _names, *, device):
+            self.loads.append(index)
+            return {"hidden": torch.empty(1, [3, 4, 5][index], 8)}
+
+    boundaries = Boundaries()
+    batches = _iter_execution_batches(
+        boundaries, 0, [0, 1, 2], {"hidden_states", "cache"},
+        device=torch.device("cpu"), token_capacity=capacity,
+        input_bytes_capacity=input_bytes_capacity,
+    )
+    for indices in expected:
+        batch_indices, values = next(batches)
+        assert batch_indices == indices
+        assert len(values) == len(indices)
+        assert boundaries.loads[-1] == indices[-1]
+    with pytest.raises(StopIteration):
+        next(batches)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (
+            {
+                "hidden_states": torch.empty(1, 4747, 2, 8),
+                "topk": torch.empty(1, 4747, 512, dtype=torch.int32),
+                "attention_mask": torch.empty(1, 4747, dtype=torch.bool),
+            },
+            4747,
+        ),
+        (
+            {
+                "input_ids": torch.empty(1, 2602, dtype=torch.long),
+                "image_patches": torch.empty(1530, 3, 14, 14),
+            },
+            2602,
+        ),
+        ({"hidden_states": torch.empty(1024, 8)}, 1024),
+    ],
+)
+def test_boundary_token_count_ignores_routing_and_feature_dimensions(
+    value, expected
+):
+    assert _boundary_token_count(value) == expected
 
 
 def test_calibration_output_reuse_requires_each_modifier_to_opt_in():
@@ -91,11 +186,248 @@ def _calibration_data():
     )
 
 
+@pytest.mark.parametrize("failure_kind", ["device", "disk", "modifier"])
+def test_admission_failure_does_not_prepare_target(
+    tmp_path, monkeypatch, failure_kind
+):
+    from llmcompressor.streaming.admission import (
+        DeviceMemoryBudget,
+        DeviceMemoryError,
+        DiskSpaceBudget,
+        DiskSpaceError,
+    )
+    from llmcompressor.streaming.modifier_contract import ModifierContractError
+
+    config = Qwen3Config(
+        vocab_size=32, hidden_size=8, intermediate_size=16,
+        num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1,
+        head_dim=4, max_position_embeddings=32, tie_word_embeddings=True,
+    )
+    checkpoint = tmp_path / "checkpoint"
+    Qwen3ForCausalLM(config).save_pretrained(checkpoint, safe_serialization=True)
+    prepared_roots = []
+    original_prepare = SubgraphWeightSession.prepare
+
+    def record_prepare(weight_session, plan, **kwargs):
+        prepared_roots.extend(plan.module_names)
+        return original_prepare(weight_session, plan, **kwargs)
+
+    monkeypatch.setattr(SubgraphWeightSession, "prepare", record_prepare)
+    recipe = _imatrix_recipe()
+    if failure_kind == "device":
+        monkeypatch.setattr(
+            "llmcompressor.streaming.pipeline.DeviceMemoryBudget",
+            lambda: DeviceMemoryBudget(available_bytes=0),
+        )
+        exception = DeviceMemoryError
+    elif failure_kind == "disk":
+        monkeypatch.setattr(
+            "llmcompressor.streaming.pipeline.DiskSpaceBudget",
+            lambda root: DiskSpaceBudget(root, available_bytes=lambda _root: 0),
+        )
+        exception = DiskSpaceError
+    else:
+        class UnknownMemoryQuantizer(QuantizationModifier):
+            def estimate_sequential_memory(self, _module, _num_tokens):
+                return None
+
+        recipe = [UnknownMemoryQuantizer(scheme="W8A8", ignore=["lm_head"])]
+        exception = ModifierContractError
+    with pytest.raises(exception):
+        streaming_oneshot(
+            model=checkpoint, dataset=_calibration_data(),
+            dataset_fingerprint="admission-failure", recipe=recipe,
+            output_dir=tmp_path / "output", work_dir=tmp_path / "work",
+            num_calibration_samples=2, max_seq_length=4,
+            target_dtype=torch.float32, device="cpu",
+        )
+
+    assert all(not name.startswith("model.layers.") for name in prepared_roots)
+    assert not (tmp_path / "output" / "FINALIZED").exists()
+
+
+def test_prefetch_defers_when_current_writer_needs_host_capacity(tmp_path, monkeypatch):
+    from llmcompressor.streaming.loading import HostMemoryBudget, HostMemoryError
+
+    config = Qwen3Config(
+        vocab_size=32, hidden_size=8, intermediate_size=16,
+        num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1,
+        head_dim=4, max_position_embeddings=32, tie_word_embeddings=True,
+    )
+    checkpoint = tmp_path / "checkpoint"
+    Qwen3ForCausalLM(config).save_pretrained(checkpoint, safe_serialization=True)
+    deferred = []
+
+    class Budget(HostMemoryBudget):
+        def reserve(self, owner, required_bytes):
+            if owner.endswith("completion headroom"):
+                deferred.append(owner)
+                raise HostMemoryError("capacity needed for current checkpoint")
+            return super().reserve(owner, required_bytes)
+
+    def unexpected_prefetch(*_args, **_kwargs):
+        raise AssertionError("prefetch must defer when completion headroom is missing")
+
+    monkeypatch.setattr("llmcompressor.streaming.pipeline.HostMemoryBudget", Budget)
+    monkeypatch.setattr(SubgraphPrefetcher, "submit", unexpected_prefetch)
+    output = streaming_oneshot(
+        model=checkpoint, dataset=_calibration_data(),
+        dataset_fingerprint="prefetch-admission", recipe=_imatrix_recipe(),
+        output_dir=tmp_path / "output", work_dir=tmp_path / "work",
+        num_calibration_samples=2, max_seq_length=4,
+        target_dtype=torch.float32, device="cpu", async_save=True,
+    )
+
+    assert deferred
+    assert (output / "FINALIZED").exists()
+
+
+@pytest.mark.parametrize("allow_growth", [False, True])
+def test_prefetch_rechecks_working_set_when_target_estimate_grows(
+    tmp_path, monkeypatch, allow_growth
+):
+    from llmcompressor.streaming import pipeline
+    from llmcompressor.streaming.admission import DeviceMemoryBudget, DeviceMemoryError
+
+    config = Qwen3Config(
+        vocab_size=32,
+        hidden_size=8,
+        intermediate_size=16,
+        num_hidden_layers=3,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=4,
+        max_position_embeddings=32,
+        tie_word_embeddings=True,
+    )
+    checkpoint = tmp_path / "checkpoint"
+    Qwen3ForCausalLM(config).save_pretrained(checkpoint, safe_serialization=True)
+    estimates = {}
+    growth_reservations = []
+    budget = DeviceMemoryBudget(available_bytes=1 << 30, safety_reserve_fraction=0)
+    original_reserve = budget.reserve
+    original_estimate = pipeline.estimate_modifier_memory
+
+    def growing_estimate(modifiers, modules, **kwargs):
+        modules = tuple(modules)
+        estimate = original_estimate(modifiers, modules, **kwargs)
+        previous = estimates.get(modules, 0)
+        estimates[modules] = previous + 1
+        return replace(
+            estimate, scratch_bytes=estimate.scratch_bytes + previous * (1 << 20)
+        )
+
+    def reserve(owner, required_bytes, **kwargs):
+        if owner.endswith("additional device working set"):
+            growth_reservations.append(required_bytes)
+            if not allow_growth:
+                raise DeviceMemoryError("injected capacity limit")
+        return original_reserve(owner, required_bytes, **kwargs)
+
+    monkeypatch.setattr(budget, "reserve", reserve)
+    monkeypatch.setattr(pipeline, "DeviceMemoryBudget", lambda: budget)
+    monkeypatch.setattr(pipeline, "estimate_modifier_memory", growing_estimate)
+    arguments = {
+        "model": checkpoint,
+        "dataset": _calibration_data(),
+        "dataset_fingerprint": "growing-prefetch-estimate",
+        "recipe": _imatrix_recipe(),
+        "output_dir": tmp_path / "output",
+        "work_dir": tmp_path / "work",
+        "num_calibration_samples": 2,
+        "max_seq_length": 4,
+        "target_dtype": torch.float32,
+        "device": "cpu",
+    }
+    if allow_growth:
+        output = streaming_oneshot(**arguments)
+        assert (output / "FINALIZED").is_file()
+        assert len(growth_reservations) == 2
+    else:
+        with pytest.raises(DeviceMemoryError, match="injected capacity limit"):
+            streaming_oneshot(**arguments)
+        assert not (tmp_path / "output" / "FINALIZED").exists()
+    assert growth_reservations
+    assert all(required > 0 for required in growth_reservations)
+    assert not budget._reservations
+
+
+@pytest.mark.parametrize("quantizer_class", [QuantizationModifier, GPTQModifier])
+@pytest.mark.parametrize("fail_initialization", [False, True])
+def test_streaming_scopes_observers_to_resident_group_and_cleans_up(
+    tmp_path, monkeypatch, quantizer_class, fail_initialization
+):
+    config = Qwen3Config(
+        vocab_size=32,
+        hidden_size=8,
+        intermediate_size=16,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=4,
+        max_position_embeddings=32,
+        tie_word_embeddings=True,
+    )
+    checkpoint = tmp_path / "checkpoint"
+    Qwen3ForCausalLM(config).save_pretrained(checkpoint, safe_serialization=True)
+    groups = []
+    captured = {}
+    original_start = QuantizationMixin.start_layerwise_calibration
+
+    def check_residency(modifier, model, modules):
+        captured.update(model=model, modifier=modifier)
+        assert not modifier._calibration_hooks
+        assert not any(hasattr(module, "weight_observer") for module in model.modules())
+        current = set(modules)
+        for module in modules:
+            weight = getattr(module, "weight", None)
+            if weight is not None:
+                assert not weight.is_meta
+        original_start(modifier, model, modules)
+        observers = [
+            module for module in model.modules() if hasattr(module, "weight_observer")
+        ]
+        assert observers
+        assert set(observers).issubset(current)
+        groups.append(observers)
+        if fail_initialization:
+            raise RuntimeError("injected group initialization failure")
+
+    monkeypatch.setattr(
+        QuantizationMixin, "start_layerwise_calibration", check_residency
+    )
+    quantizer = quantizer_class(
+        scheme="W8A8", ignore=["lm_head"], weight_observer="imatrix_mse"
+    )
+    arguments = {
+        "model": checkpoint,
+        "dataset": _calibration_data(),
+        "dataset_fingerprint": "a" * 64,
+        "recipe": quantizer,
+        "output_dir": tmp_path / "output",
+        "work_dir": tmp_path / "work",
+        "num_calibration_samples": 2,
+        "max_seq_length": 4,
+        "target_dtype": torch.float32,
+    }
+    if fail_initialization:
+        with pytest.raises(RuntimeError, match="injected group initialization failure"):
+            streaming_oneshot(**arguments)
+        assert len(groups) == 1
+    else:
+        streaming_oneshot(**arguments)
+        assert len(groups) == 2
+
+    assert not captured["modifier"]._calibration_hooks
+    assert not captured["modifier"]._hooks
+    assert not any(
+        hasattr(module, "weight_observer") for module in captured["model"].modules()
+    )
+    assert all(parameter.is_meta for parameter in captured["model"].parameters())
+
+
 def _imatrix_recipe():
     return [
-        IMatrixGatherer(
-            ignore=["lm_head"], attach_by_initialize=False
-        ),
         QuantizationModifier(
             scheme="W8A8",
             targets=["Linear"],
@@ -124,7 +456,6 @@ def _imatrix_recipe_with_scale_dtype(scale_dtype: torch.dtype | None):
         ),
     )
     return [
-        IMatrixGatherer(ignore=["lm_head"], attach_by_initialize=False),
         QuantizationModifier(config_groups={"group_0": scheme}, ignore=["lm_head"]),
     ]
 
@@ -289,7 +620,6 @@ def test_pretrained_streaming_packs_w4a8_final_shard(tmp_path, async_save):
         dataset=_calibration_data(),
         dataset_fingerprint="7" * 64,
         recipe=[
-            IMatrixGatherer(ignore=["lm_head"]),
             QuantizationModifier(
                 config_groups={"group_0": scheme}, ignore=["lm_head"]
             ),
@@ -430,7 +760,6 @@ def test_pretrained_streaming_writes_each_subgraph_as_final_shard(
         dataset=dataset,
         dataset_fingerprint="d" * 64,
         recipe=[
-            IMatrixGatherer(ignore=["lm_head"]),
             QuantizationModifier(
                 scheme="W8A8",
                 targets=["Linear"],
@@ -444,15 +773,13 @@ def test_pretrained_streaming_writes_each_subgraph_as_final_shard(
         max_seq_length=4,
         target_dtype=torch.float32,
         async_save=True,
+        device="cpu",
     )
 
     assert (output / "FINALIZED").is_file()
     saved_recipe = yaml.safe_load((output / "recipe.yaml").read_text())
     saved_modifiers = saved_recipe["default_stage"]["default_modifiers"]
-    assert set(saved_modifiers) == {
-        "IMatrixGatherer",
-        "QuantizationModifier",
-    }
+    assert set(saved_modifiers) == {"QuantizationModifier"}
     staging = tmp_path / "work" / "staging"
     assert not (staging / "transactions").exists()
     assert not list(staging.rglob("*.bin"))
@@ -475,7 +802,6 @@ def test_pretrained_streaming_writes_each_subgraph_as_final_shard(
         dataset=dataset,
         dataset_fingerprint="d" * 64,
         recipe=[
-            IMatrixGatherer(ignore=["lm_head"]),
             QuantizationModifier(
                 scheme="W8A8",
                 targets=["Linear"],
@@ -550,6 +876,10 @@ def test_normal_mode_replaces_incompatible_metadata_then_cleans_work(tmp_path):
     )
     work = tmp_path / "work"
     _seed_incompatible_run_metadata(checkpoint, work)
+    # A failed direct write may have left the first shard in the publish directory.
+    publish = work / "publish"
+    publish.mkdir()
+    (publish / "model-subgraph-00000.safetensors").write_bytes(b"stale")
 
     output = streaming_oneshot(
         model=checkpoint,
@@ -694,6 +1024,8 @@ def test_finalize_only_publishes_completed_direct_writer_shards(
 
 
 def test_checkpoint_progress_persists_boundaries_and_prefetches(tmp_path, monkeypatch):
+    from llmcompressor.streaming.finalize import finalize_streaming_checkpoint
+
     config = Qwen3Config(
         vocab_size=32,
         hidden_size=8,
@@ -718,27 +1050,51 @@ def test_checkpoint_progress_persists_boundaries_and_prefetches(tmp_path, monkey
 
     monkeypatch.setattr(SubgraphPrefetcher, "submit", record_submit)
 
-    streaming_oneshot(
-        model=checkpoint,
-        dataset=_calibration_data(),
-        dataset_fingerprint="9" * 64,
-        recipe=_imatrix_recipe(),
-        output_dir=tmp_path / "output",
-        work_dir=tmp_path / "work",
-        num_calibration_samples=2,
-        max_seq_length=4,
-        target_dtype=torch.float32,
-        checkpoint_progress=True,
+    work = tmp_path / "output.work"
+    arguments = {
+        "model": checkpoint,
+        "dataset_fingerprint": "9" * 64,
+        "output_dir": tmp_path / "output",
+        "work_dir": work,
+        "num_calibration_samples": 2,
+        "max_seq_length": 4,
+        "target_dtype": torch.float32,
+        "checkpoint_progress": True,
+        "device": "cpu",
+    }
+
+    def fail_finalize(**_kwargs):
+        raise RuntimeError("injected finalization failure")
+
+    monkeypatch.setattr(
+        "llmcompressor.streaming.pretrained.finalize_streaming_checkpoint",
+        fail_finalize,
     )
+    with pytest.raises(RuntimeError, match="injected finalization failure"):
+        streaming_oneshot(
+            dataset=_calibration_data(), recipe=_imatrix_recipe(), **arguments
+        )
 
     assert submitted
-    transaction = (
-        tmp_path / "work/staging/transactions/subgraph-00000/metadata.json"
-    )
+    transaction = work / "staging/transactions/subgraph-00000/metadata.json"
     assert '"boundary": {' in transaction.read_text()
 
+    monkeypatch.setattr(
+        "llmcompressor.streaming.pretrained.finalize_streaming_checkpoint",
+        finalize_streaming_checkpoint,
+    )
+    result = streaming_oneshot(
+        dataset=_calibration_data(), recipe=_imatrix_recipe(), **arguments
+    )
 
-def test_streaming_gptq_matches_sequential_oneshot(tmp_path, monkeypatch):
+    assert (result / "FINALIZED").is_file()
+    assert not work.exists()
+
+
+@pytest.mark.parametrize("targets_per_subgraph", [1, 2])
+def test_streaming_gptq_matches_sequential_oneshot(
+    tmp_path, monkeypatch, targets_per_subgraph
+):
     config = Qwen3Config(
         vocab_size=32,
         hidden_size=8,
@@ -784,19 +1140,30 @@ def test_streaming_gptq_matches_sequential_oneshot(tmp_path, monkeypatch):
         precision="float32",
         pipeline="sequential",
         sequential_targets=["Qwen3DecoderLayer"],
+        sequential_targets_per_subgraph=targets_per_subgraph,
     )
 
     remaining_statistics = []
+    sample_counts = []
+    metadata_reads = []
     original = GPTQModifier.compress_module_list
+    original_get = InMemoryBoundaryActivationStore.get
 
-    def record_release(self, modules):
-        result = original(self, modules)
+    def record_get(store, boundary, batch, *, device="cpu"):
+        if torch.device(device).type == "meta":
+            metadata_reads.append((boundary, batch))
+        return original_get(store, boundary, batch, device=device)
+
+    def record_release(self, modules, *, batch_size_cap=None):
+        sample_counts.extend(count.item() for count in self._num_samples.values())
+        result = original(self, modules, batch_size_cap=batch_size_cap)
         remaining_statistics.append(
             (len(self._hessians), len(self._num_samples))
         )
         return result
 
     monkeypatch.setattr(GPTQModifier, "compress_module_list", record_release)
+    monkeypatch.setattr(InMemoryBoundaryActivationStore, "get", record_get)
     streamed = streaming_oneshot(
         model=checkpoint,
         dataset=_calibration_data(),
@@ -823,6 +1190,7 @@ def test_streaming_gptq_matches_sequential_oneshot(tmp_path, monkeypatch):
         num_calibration_samples=2,
         max_seq_length=4,
         target_dtype=torch.float32,
+        sequential_targets_per_subgraph=targets_per_subgraph,
     )
 
     expected = _checkpoint_tensors(baseline)
@@ -832,9 +1200,24 @@ def test_streaming_gptq_matches_sequential_oneshot(tmp_path, monkeypatch):
         assert torch.equal(actual[name], expected[name]), name
     assert remaining_statistics
     assert all(counts == (0, 0) for counts in remaining_statistics)
+    assert sample_counts
+    assert set(sample_counts) == {2}
+    assert metadata_reads == [
+        (boundary, batch)
+        for boundary in range(0, 2, targets_per_subgraph)
+        for batch in range(2)
+    ]
 
 
-def test_streaming_imatrix_rtn_matches_sequential_oneshot(tmp_path, monkeypatch):
+@pytest.mark.parametrize("use_imatrix", [False, True])
+def test_streaming_imatrix_rtn_matches_sequential_oneshot(
+    tmp_path, monkeypatch, use_imatrix
+):
+    def recipe():
+        return _imatrix_recipe() if use_imatrix else [
+            QuantizationModifier(scheme="W8A8", ignore=["lm_head"])
+        ]
+
     config = Qwen3Config(
         vocab_size=32,
         hidden_size=8,
@@ -856,7 +1239,7 @@ def test_streaming_imatrix_rtn_matches_sequential_oneshot(tmp_path, monkeypatch)
     oneshot(
         model=str(checkpoint),
         dataset=_calibration_data(),
-        recipe=_imatrix_recipe(),
+        recipe=recipe(),
         output_dir=baseline,
         num_calibration_samples=2,
         max_seq_length=4,
@@ -883,7 +1266,7 @@ def test_streaming_imatrix_rtn_matches_sequential_oneshot(tmp_path, monkeypatch)
         model=checkpoint,
         dataset=_calibration_data(),
         dataset_fingerprint="f" * 64,
-        recipe=_imatrix_recipe(),
+        recipe=recipe(),
         output_dir=tmp_path / "streamed",
         work_dir=tmp_path / "work",
         num_calibration_samples=2,
@@ -954,7 +1337,7 @@ def test_rtn_reuses_calibration_forward_and_preserves_quantized_checkpoint(
 
     monkeypatch.setattr(Subgraph, "forward", record_forward)
 
-    def run(name):
+    def run(name, propagate_error=None):
         return streaming_oneshot(
             model=checkpoint,
             dataset=_calibration_data(),
@@ -967,17 +1350,16 @@ def test_rtn_reuses_calibration_forward_and_preserves_quantized_checkpoint(
             target_dtype=dtype,
             device=device,
             checkpoint_progress=checkpoint_progress,
+            propagate_error=propagate_error,
         )
 
     reused = run("reused")
     assert len(calls) == 4  # Two layers, two batches, one calibration pass.
     calls.clear()
-    monkeypatch.setattr(
-        "llmcompressor.streaming.pipeline._can_reuse_calibration_outputs",
-        lambda _recipe: False,
-    )
-    recomputed = run("recomputed")
-    assert len(calls) == 6  # Calibration plus propagation for the first layer.
+    with pytest.warns(UserWarning, match="has no effect for QuantizationModifier"):
+        recomputed = run("recomputed", propagate_error=True)
+    # RTN compression follows propagation, so an explicit True is downgraded.
+    assert len(calls) == 4
     actual = _checkpoint_tensors(reused)
     expected = _checkpoint_tensors(recomputed)
     assert actual.keys() == expected.keys()
@@ -986,9 +1368,13 @@ def test_rtn_reuses_calibration_forward_and_preserves_quantized_checkpoint(
 
 
 def _assert_streaming_matches_oneshot(
-    tmp_path, *, transform, quantizer, fingerprint
+    tmp_path, *, transform, quantizer, fingerprint, targets_per_subgraph=1,
+    propagate_error=None,
 ):
-    transform_name = type(transform()).__name__
+    transform_instance = transform() if transform is not None else None
+    transform_name = (
+        type(transform_instance).__name__ if transform_instance is not None else ""
+    )
     config = Qwen3Config(
         vocab_size=32,
         hidden_size=8,
@@ -1010,24 +1396,36 @@ def _assert_streaming_matches_oneshot(
     oneshot(
         model=str(checkpoint),
         dataset=_calibration_data(),
-        recipe=[transform(), quantizer()],
+        recipe=(
+            [quantizer()]
+            if transform_instance is None
+            else [transform_instance, quantizer()]
+        ),
         output_dir=baseline,
         num_calibration_samples=2,
         max_seq_length=4,
         precision="float32",
         pipeline="sequential",
         sequential_targets=["Qwen3DecoderLayer"],
+        sequential_targets_per_subgraph=targets_per_subgraph,
+        **({"propagate_error": propagate_error} if propagate_error is not None else {}),
     )
     streamed = streaming_oneshot(
         model=checkpoint,
         dataset=_calibration_data(),
         dataset_fingerprint=fingerprint * 64,
-        recipe=[transform(), quantizer()],
+        recipe=(
+            [quantizer()]
+            if transform_instance is None
+            else [transform(), quantizer()]
+        ),
         output_dir=tmp_path / "streamed",
         work_dir=tmp_path / "work",
         num_calibration_samples=2,
         max_seq_length=4,
         target_dtype=torch.float32,
+        sequential_targets_per_subgraph=targets_per_subgraph,
+        propagate_error=propagate_error,
     )
 
     expected = _checkpoint_tensors(baseline)
@@ -1063,6 +1461,28 @@ def _assert_streaming_matches_oneshot(
     )
 
 
+@pytest.mark.parametrize(
+    "quantizer_type,propagate_error",
+    [
+        (QuantizationModifier, False),
+        (GPTQModifier, False),
+        (GPTQModifier, True),
+    ],
+)
+def test_streaming_propagation_switch_matches_sequential_oneshot(
+    tmp_path, propagate_error, quantizer_type
+):
+    _assert_streaming_matches_oneshot(
+        tmp_path,
+        transform=lambda: None,
+        quantizer=lambda: quantizer_type(
+            scheme="W8A8", ignore=["lm_head"]
+        ),
+        fingerprint="9",
+        propagate_error=propagate_error,
+    )
+
+
 def test_streaming_smoothquant_matches_sequential_oneshot(tmp_path):
     _assert_streaming_matches_oneshot(
         tmp_path,
@@ -1071,6 +1491,18 @@ def test_streaming_smoothquant_matches_sequential_oneshot(tmp_path):
             scheme="W8A8", ignore=["lm_head"]
         ),
         fingerprint="6",
+    )
+
+
+def test_streaming_grouped_targets_match_sequential_oneshot(tmp_path):
+    _assert_streaming_matches_oneshot(
+        tmp_path,
+        transform=lambda: None,
+        quantizer=lambda: QuantizationModifier(
+            scheme="W8A8", ignore=["lm_head"]
+        ),
+        fingerprint="8",
+        targets_per_subgraph=2,
     )
 
 
@@ -1097,31 +1529,52 @@ def test_streaming_awq_matches_sequential_oneshot(tmp_path):
     )
 
 
-def test_streaming_sparsegpt_composes_with_quantization(tmp_path):
-    _assert_streaming_matches_oneshot(
-        tmp_path,
-        transform=lambda: SparseGPTModifier(
-            sparsity=0.5,
-            targets=["Linear"],
-            ignore=["re:.*lm_head"],
-        ),
-        quantizer=lambda: QuantizationModifier(
-            scheme="W8A8", ignore=["lm_head"]
-        ),
-        fingerprint="4",
+@pytest.mark.parametrize("checkpoint_progress", [False, True])
+def test_pretrained_output_checks_inputs_and_shards(
+    tmp_path, monkeypatch, checkpoint_progress
+):
+    config = Qwen3Config(
+        vocab_size=32, hidden_size=8, intermediate_size=16, num_hidden_layers=1,
+        num_attention_heads=2, num_key_value_heads=1, head_dim=4,
+        max_position_embeddings=32, tie_word_embeddings=True,
     )
+    checkpoint = tmp_path / "checkpoint"
+    Qwen3ForCausalLM(config).save_pretrained(checkpoint, safe_serialization=True)
+    work = tmp_path / "work"
 
+    def run(**changes):
+        kwargs = dict(
+            model=checkpoint,
+            dataset=_calibration_data(),
+            dataset_fingerprint="same",
+            recipe=_imatrix_recipe(),
+            output_dir=tmp_path / "output",
+            work_dir=work,
+            num_calibration_samples=2,
+            max_seq_length=4,
+            target_dtype=torch.float32,
+            checkpoint_progress=checkpoint_progress,
+            device="cpu",
+        )
+        return streaming_oneshot(**{**kwargs, **changes})
 
-def test_streaming_wanda_composes_with_quantization(tmp_path):
-    _assert_streaming_matches_oneshot(
-        tmp_path,
-        transform=lambda: WandaPruningModifier(
-            sparsity=0.5,
-            targets=["Linear"],
-            ignore=["re:.*lm_head"],
-        ),
-        quantizer=lambda: QuantizationModifier(
-            scheme="W8A8", ignore=["lm_head"]
-        ),
-        fingerprint="5",
+    output = run()
+    monkeypatch.setattr(
+        "llmcompressor.streaming.pretrained.run_subgraph_streaming_pipeline",
+        Mock(side_effect=AssertionError("must not requantize")),
     )
+    assert run() == output
+    assert not work.exists()
+    changed = _calibration_data()
+    changed.dataset[0]["input_ids"][0] = 7
+    for change in (
+        {"dataset": changed},
+        {"recipe": [QuantizationModifier(scheme="W8A8", ignore=["lm_head"])]},
+        {"processor_identity": {"version": 2}},
+    ):
+        with pytest.raises(ArtifactCompatibilityError, match="different run"):
+            run(**change)
+    next(output.glob("*.safetensors")).unlink()
+    with pytest.raises(ArtifactCompatibilityError, match="changed published"):
+        run()
+    assert not work.exists()

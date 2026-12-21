@@ -696,11 +696,13 @@ class HFProxy(Proxy):
 
     def __len__(self):
         if hasattr(self, "_metadata") and self._metadata is not None:
+            self._record_input_specialization()
             return len(self._metadata)
         return super().__len__()
 
     def __bool__(self):
         if hasattr(self, "_metadata") and self._metadata is not None:
+            self._record_input_specialization()
             return self._metadata
         return super().__bool__()
 
@@ -718,8 +720,14 @@ class HFProxy(Proxy):
 
     def __contains__(self, key):
         if hasattr(self, "_metadata") and self._metadata is not None:
+            self._record_input_specialization()
             return key in self._metadata
         return super().__contains__(key)
+
+    def _record_input_specialization(self):
+        record = getattr(self.tracer, "record_input_specialization", None)
+        if record is not None:
+            record(self.node)
 
 
 class HFAttribute(HFProxy):
@@ -832,7 +840,7 @@ class HFProxyableCacheMeta(type):
                 "before creating the class with this meta"
             )
 
-        instance = super().__new__(cls, name, bases, attrs)  # "instance" of Type[Cache]
+        instance = super().__new__(cls, name, bases, attrs)  # "instance" of type[Cache]
         for attr_name in dir(instance):
             attr = getattr(instance, attr_name, None)
             if attr is None:
@@ -1571,6 +1579,21 @@ class HFTracer(Tracer):
                     # Without this, torch.jit.script fails because the inputs type is Optional[torch.Tensor].
                     # It cannot infer on the attributes and methods the input should have, and fails.
                     node.type = torch.Tensor
+                # It is a concrete arg so it is not used and should be removed.
+                else:
+                    to_visit = [node]
+                    to_delete = collections.OrderedDict()
+                    while to_visit:
+                        n = to_visit.pop(0)
+                        if n in to_delete:
+                            to_delete.move_to_end(n)
+                        to_delete[n] = None
+                        to_visit += list(n.users.keys())
+                    # don't prune if the node actually flows to the output
+                    if any(n.op == "output" for n in to_delete):
+                        continue
+                    for user in reversed(to_delete.keys()):
+                        self.graph.erase_node(user)
 
             # TODO: solves GraphModule creation.
             # Without this, return type annotation "Tuple" is causing code execution failure.
@@ -1694,7 +1717,7 @@ def symbolic_trace(
             The names of the inputs of the traced model. If unset, model.dummy_inputs.keys() are used instead.
         disable_check (`bool`, *optional*, defaults to `False`):
             If `True`, no check is done before trying to trace the model, this is mostly usesul for debugging purposes.
-        tracer_cls (`Type[HFTracer]`, *optional*, defaults to `HFTracer`):
+        tracer_cls (`type[HFTracer]`, *optional*, defaults to `HFTracer`):
             The tracer class to use for instantiating the tracer. If unset, `HFTracer` is used instead.
 
     Returns:

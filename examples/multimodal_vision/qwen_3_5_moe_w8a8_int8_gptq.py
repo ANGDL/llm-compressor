@@ -143,7 +143,6 @@ oneshot(
     data_collator=data_collator,
     preprocessing_num_workers=2,
     dataloader_num_workers=2,
-    sequential_prefetch=True,
     sequential_targets=["Qwen3_5MoeDecoderLayer"],
 )
 

@@ -134,6 +134,27 @@ def test_committed_boundary_is_validated_and_reloaded(tmp_path):
     assert writer.committed_boundary("subgraph-00000") is None
 
 
+def test_boundary_metadata_supports_torch_scalar_metadata(tmp_path):
+    writer = StreamingCheckpointWriter(tmp_path, run_fingerprint="run-a")
+    value = {
+        "dtype": torch.bfloat16,
+        "device": torch.device("cpu"),
+        "layout": torch.strided,
+    }
+    with writer.transaction("subgraph-00000") as transaction:
+        transaction.write_boundary(0, value, boundary=1)
+        transaction.commit()
+
+    metadata = json.loads(
+        (tmp_path / "transactions/subgraph-00000/metadata.json").read_text()
+    )
+    structure = metadata["boundary"]["batches"][0]["summary"]["structure"]
+    described = {item["key"]: item["value"] for item in structure["items"]}
+    assert described["dtype"] == {"type": "torch.dtype", "value": "torch.bfloat16"}
+    assert described["device"] == {"type": "torch.device", "value": "cpu"}
+    assert described["layout"] == {"type": "torch.layout", "value": "torch.strided"}
+
+
 def test_transaction_metadata_contains_payload_checksum(tmp_path):
     writer = StreamingCheckpointWriter(tmp_path, run_fingerprint="run-a")
     with writer.transaction("subgraph-00000") as transaction:
@@ -321,3 +342,22 @@ def test_direct_writer_publishes_state_only_after_header_validation(
 
     assert not list(tmp_path.glob("*.safetensors"))
     assert not list((tmp_path / ".streaming-state").glob("*.json"))
+
+
+def test_ep_target_manifest_detects_missing_and_changed_windows(tmp_path):
+    writer = DirectSafetensorsWriter(tmp_path, run_fingerprint="run")
+    with pytest.raises(RuntimeError, match="Missing completed EP"):
+        writer.verify_expert_targets([])
+    with AsyncDirectSafetensorsWriter(writer, max_pending=2) as queue:
+        for i in range(2):
+            queue.write_shard(f"subgraph-00000-r0-w{i}", {f"e{i}": torch.ones(1)})
+        queue.flush()
+        writer.commit_expert_targets()
+        queue.write_shard("static-00000", {"extra": torch.ones(1)})
+    states = writer.committed_metadata()
+    writer.verify_expert_targets(states)
+    with pytest.raises(RuntimeError, match="changed EP"):
+        writer.verify_expert_targets(states[:-1])
+    states[-1]["tensor_names"] = ["replacement"]
+    with pytest.raises(RuntimeError, match="changed EP"):
+        writer.verify_expert_targets(states)

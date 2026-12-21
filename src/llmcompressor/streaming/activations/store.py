@@ -7,7 +7,8 @@ import pickle
 import shutil
 import uuid
 from abc import ABC, abstractmethod
-from dataclasses import fields, is_dataclass
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator
 
@@ -19,7 +20,21 @@ if TYPE_CHECKING:
         HostMemoryReservation,
     )
 
-_PRIMITIVE_TYPES = (type(None), bool, int, float, str, bytes)
+_PRIMITIVE_TYPES = (type(None), bool, int, float, str, bytes, torch.dtype)
+_SAMPLED_DTYPES = {
+    torch.bool,
+    torch.uint8,
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+    torch.float64,
+    torch.complex64,
+    torch.complex128,
+}
 _KV_CACHE_NAMES = {
     "cache",
     "key_cache",
@@ -39,6 +54,23 @@ def _contains_kv_cache_name(name: object) -> bool:
     return isinstance(name, str) and name.lower() in _KV_CACHE_NAMES
 
 
+def _content_key(tensor: torch.Tensor) -> tuple:
+    """Narrow candidates before checking full tensor equality."""
+
+    signature = (tensor.dtype, tuple(tensor.shape))
+    if (
+        tensor.layout != torch.strided
+        or tensor.dtype not in _SAMPLED_DTYPES
+        or not tensor.numel()
+    ):
+        return signature
+    return (
+        *signature,
+        tensor[(0,) * tensor.ndim].item(),
+        tensor[(-1,) * tensor.ndim].item(),
+    )
+
+
 def _snapshot(
     value: Any,
     device: torch.device,
@@ -46,6 +78,7 @@ def _snapshot(
     *,
     memo: dict[int, torch.Tensor] | None = None,
     content_candidates: dict[tuple, list[torch.Tensor]] | None = None,
+    identity_candidates: dict[int, torch.Tensor] | None = None,
 ) -> Any:
     """Detach supported values and reject opaque or KV-cache objects."""
 
@@ -54,17 +87,23 @@ def _snapshot(
         identity = id(value)
         if identity in memo:
             return memo[identity]
+        if identity_candidates is not None:
+            reused = identity_candidates.get(identity)
+            if reused is not None:
+                memo[identity] = reused
+                return reused
         detached = value.detach()
         snapshot = detached.to(device=device)
-        if snapshot.device == detached.device:
-            snapshot = snapshot.clone()
         if content_candidates is not None:
-            signature = (snapshot.dtype, tuple(snapshot.shape))
-            for candidate in content_candidates.get(signature, ()):
+            key = _content_key(snapshot)
+            for candidate in content_candidates.get(key, ()):
                 if torch.equal(snapshot, candidate):
                     memo[identity] = candidate
                     return candidate
-            content_candidates.setdefault(signature, []).append(snapshot)
+        if snapshot.device == detached.device:
+            snapshot = snapshot.clone()
+        if content_candidates is not None:
+            content_candidates.setdefault(key, []).append(snapshot)
         memo[identity] = snapshot
         return snapshot
     if isinstance(value, _PRIMITIVE_TYPES):
@@ -84,6 +123,7 @@ def _snapshot(
                 f"{path}.{field.name}",
                 memo=memo,
                 content_candidates=content_candidates,
+                identity_candidates=identity_candidates,
             )
         try:
             return type(value)(**values)
@@ -99,6 +139,7 @@ def _snapshot(
                 f"{path}[{index}]",
                 memo=memo,
                 content_candidates=content_candidates,
+                identity_candidates=identity_candidates,
             )
             for index, item in enumerate(value)
         ]
@@ -110,6 +151,7 @@ def _snapshot(
                 f"{path}[{index}]",
                 memo=memo,
                 content_candidates=content_candidates,
+                identity_candidates=identity_candidates,
             )
             for index, item in enumerate(value)
         )
@@ -130,6 +172,7 @@ def _snapshot(
                 f"{path}.{key}",
                 memo=memo,
                 content_candidates=content_candidates,
+                identity_candidates=identity_candidates,
             )
         return result
     raise TypeError(
@@ -188,8 +231,32 @@ def _tensor_bytes(value: Any, seen: set[int] | None = None) -> int:
     return 0
 
 
+def _tensors(value: Any) -> Iterator[torch.Tensor]:
+    if isinstance(value, torch.Tensor):
+        yield value
+    elif is_dataclass(value) and not isinstance(value, type):
+        for item in fields(value):
+            yield from _tensors(getattr(value, item.name))
+    elif isinstance(value, Mapping):
+        for item in value.values():
+            yield from _tensors(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _tensors(item)
+
+
+@dataclass(frozen=True)
+class ExecutionBoundaryMetadata:
+    """Metadata for exactly the tensors transferred by an execution read."""
+
+    values: Any
+    tensor_bytes: int
+
+
 class BoundaryActivationStore(ABC):
     """Common batch-oriented interface for adjacent target activations."""
+
+    routing_inputs_are_borrowed = False
 
     @abstractmethod
     def put(self, boundary: int, batch: int, value: Any) -> None:
@@ -217,17 +284,65 @@ class BoundaryActivationStore(ABC):
     def _delete_batch(self, boundary: int, batch: int) -> None:
         """Delete one committed batch after its replacement is durable."""
 
+    def get_for_execution(
+        self,
+        boundary: int,
+        batch: int,
+        input_names: Collection[str],
+        *,
+        device: torch.device | str = "cpu",
+    ) -> Any:
+        """Read group inputs and aliases, retaining unused values privately.
+
+        Commit partial execution results with consumed_names to preserve carry.
+        Reads isolate tensors from the store, including inputs mutated in place.
+        """
+        return self.get(boundary, batch, device=device)
+
+    def execution_metadata(
+        self, boundary: int, batch: int, input_names: Collection[str]
+    ) -> ExecutionBoundaryMetadata:
+        values = self.get_for_execution(
+            boundary, batch, input_names, device="meta"
+        )
+        return ExecutionBoundaryMetadata(values, _tensor_bytes(values))
+
+    def read_for_routing(
+        self, boundary: int, batch: int, input_names: Collection[str]
+    ) -> Any:
+        """Read CPU inputs for a verified nonmutating routing graph."""
+        return self.get_for_execution(boundary, batch, input_names, device="cpu")
+
     def commit_propagated_batch(
         self,
         source_boundary: int,
         destination_boundary: int,
         batch: int,
         value: Any,
+        *,
+        consumed_names: Collection[str] | None = None,
+        reuse_source_aliases: bool = False,
+        take_ownership: bool = False,
     ) -> None:
-        """Commit a CPU destination before consuming its matching source batch."""
+        """Commit a CPU destination before consuming its matching source batch.
 
+        With ``take_ownership``, callers relinquish the output tensor storage,
+        including all views, after a successful commit. Stores may adopt those
+        CPU tensors instead of copying them. Execution reads still isolate them.
+        """
+
+        del reuse_source_aliases, take_ownership
         if source_boundary == destination_boundary:
             raise ValueError("Propagation boundaries must be distinct")
+        if consumed_names is not None:
+            source = self.get(source_boundary, batch)
+            value = {
+                **{
+                    name: item for name, item in source.items()
+                    if name not in consumed_names
+                },
+                **value,
+            }
         self.put(destination_boundary, batch, value)
         self._delete_batch(source_boundary, batch)
 
@@ -240,6 +355,8 @@ class BoundaryActivationStore(ABC):
 
 class InMemoryBoundaryActivationStore(BoundaryActivationStore):
     """Keep detached activation snapshots on a configured device."""
+
+    routing_inputs_are_borrowed = True
 
     def __init__(
         self,
@@ -255,25 +372,60 @@ class InMemoryBoundaryActivationStore(BoundaryActivationStore):
         self.host_budget = host_budget
         self._boundaries: dict[int, dict[int, Any]] = {}
         self._reservations: dict[int, dict[int, HostMemoryReservation]] = {}
+        self._execution_names: dict[
+            tuple[int, int, frozenset[str]], frozenset[str]
+        ] = {}
 
     def put(self, boundary: int, batch: int, value: Any) -> None:
+        self._put(boundary, batch, value)
+
+    def _put(
+        self,
+        boundary: int,
+        batch: int,
+        value: Any,
+        carried: Mapping[str, Any] | None = None,
+        reused: Collection[torch.Tensor] | None = None,
+        take_ownership: bool = False,
+    ) -> None:
         _check_index(boundary, "boundary")
         _check_index(batch, "batch")
+        complete_value = value if carried is None else {**carried, **value}
         reservation = (
             self.host_budget.reserve(
                 f"activation boundary {boundary} batch {batch}",
-                _tensor_bytes(value),
+                _tensor_bytes(complete_value),
             )
             if self.host_budget is not None
             else None
         )
         try:
+            identities = (
+                {id(tensor): tensor for tensor in reused}
+                if reused is not None else {}
+            )
+            if take_ownership:
+                for tensor in _tensors(value):
+                    if tensor.device.type != "cpu":
+                        raise ValueError("Only CPU output tensors can be adopted")
+                    if id(tensor) not in identities:
+                        identities[id(tensor)] = tensor.detach()
+            candidates = {} if self.deduplicate_tensors else None
+            if candidates is not None and carried is not None:
+                seen = set()
+                for tensor in _tensors(carried):
+                    if id(tensor) not in seen:
+                        seen.add(id(tensor))
+                        candidates.setdefault(_content_key(tensor), []).append(tensor)
             snapshot = _snapshot(
                 value,
                 self.storage_device,
                 memo={},
-                content_candidates={} if self.deduplicate_tensors else None,
+                content_candidates=candidates,
+                identity_candidates=identities or None,
             )
+            if carried is not None:
+                snapshot = {**carried, **snapshot}
             if reservation is not None:
                 reservation.commit(_tensor_bytes(snapshot))
                 reservation.release_reserved(reservation.reserved_bytes)
@@ -283,6 +435,7 @@ class InMemoryBoundaryActivationStore(BoundaryActivationStore):
             raise
         previous = self._reservations.get(boundary, {}).pop(batch, None)
         self._boundaries.setdefault(boundary, {})[batch] = snapshot
+        self._invalidate_execution_names(boundary, batch)
         if reservation is not None:
             self._reservations.setdefault(boundary, {})[batch] = reservation
         if previous is not None:
@@ -301,6 +454,110 @@ class InMemoryBoundaryActivationStore(BoundaryActivationStore):
             ) from error
         return _move(value, torch.device(device), memo={})
 
+    def get_for_execution(
+        self,
+        boundary: int,
+        batch: int,
+        input_names: Collection[str],
+        *,
+        device: torch.device | str = "cpu",
+    ) -> Any:
+        _check_index(boundary, "boundary")
+        _check_index(batch, "batch")
+        try:
+            value = self._boundaries[boundary][batch]
+        except KeyError as error:
+            raise KeyError(
+                f"Boundary {boundary}, batch {batch} is not committed"
+            ) from error
+        if not isinstance(value, Mapping):
+            return self.get(boundary, batch, device=device)
+        selected = self._select_execution_names(boundary, batch, value, input_names)
+        return _move(
+            {name: item for name, item in value.items() if name in selected},
+            torch.device(device),
+            memo={},
+        )
+
+    def _select_execution_names(self, boundary, batch, value, input_names):
+        key = (boundary, batch, frozenset(input_names))
+        if key in self._execution_names:
+            return self._execution_names[key]
+        selected = set(input_names)
+        missing = selected - value.keys()
+        if missing:
+            raise KeyError(f"Missing boundary inputs: {sorted(missing)}")
+        identities = {
+            name: {id(tensor) for tensor in _tensors(item)}
+            for name, item in value.items()
+        }
+        active = set().union(*(identities[name] for name in selected))
+        while True:
+            aliases = {
+                name for name, tensors in identities.items()
+                if name not in selected and tensors & active
+            }
+            if not aliases:
+                break
+            selected.update(aliases)
+            active.update(set().union(*(identities[name] for name in aliases)))
+        result = frozenset(selected)
+        self._execution_names[key] = result
+        return result
+
+    def read_for_routing(self, boundary, batch, input_names):
+        value = self._boundaries[boundary][batch]
+        if not isinstance(value, Mapping):
+            return super().read_for_routing(boundary, batch, input_names)
+        selected = self._select_execution_names(boundary, batch, value, input_names)
+        return {name: item for name, item in value.items() if name in selected}
+
+    def _invalidate_execution_names(self, boundary, batch=None):
+        for key in tuple(self._execution_names):
+            if key[0] == boundary and (batch is None or key[1] == batch):
+                del self._execution_names[key]
+
+    def commit_propagated_batch(
+        self,
+        source_boundary: int,
+        destination_boundary: int,
+        batch: int,
+        value: Any,
+        *,
+        consumed_names: Collection[str] | None = None,
+        reuse_source_aliases: bool = False,
+        take_ownership: bool = False,
+    ) -> None:
+        if consumed_names is None:
+            return super().commit_propagated_batch(
+                source_boundary,
+                destination_boundary,
+                batch,
+                value,
+                reuse_source_aliases=reuse_source_aliases,
+                take_ownership=take_ownership,
+            )
+        if source_boundary == destination_boundary:
+            raise ValueError("Propagation boundaries must be distinct")
+        _check_index(source_boundary, "source_boundary")
+        _check_index(batch, "batch")
+        try:
+            source = self._boundaries[source_boundary][batch]
+        except KeyError as error:
+            raise KeyError(
+                f"Boundary {source_boundary}, batch {batch} is not committed"
+            ) from error
+        carried = {
+            name: item for name, item in source.items()
+            if name not in consumed_names and name not in value
+        }
+        reused = tuple(_tensors(source)) if reuse_source_aliases else None
+        self._put(
+            destination_boundary, batch, value, carried,
+            reused=reused, take_ownership=take_ownership,
+        )
+        self._delete_batch(source_boundary, batch)
+
     def batch_indices(self, boundary: int) -> tuple[int, ...]:
         _check_index(boundary, "boundary")
         return tuple(sorted(self._boundaries.get(boundary, {})))
@@ -308,6 +565,7 @@ class InMemoryBoundaryActivationStore(BoundaryActivationStore):
     def delete(self, boundary: int) -> None:
         _check_index(boundary, "boundary")
         self._boundaries.pop(boundary, None)
+        self._invalidate_execution_names(boundary)
         for reservation in self._reservations.pop(boundary, {}).values():
             reservation.close()
 
@@ -319,6 +577,7 @@ class InMemoryBoundaryActivationStore(BoundaryActivationStore):
     def _delete_batch(self, boundary: int, batch: int) -> None:
         _check_index(boundary, "boundary")
         _check_index(batch, "batch")
+        self._invalidate_execution_names(boundary, batch)
         batches = self._boundaries.get(boundary)
         if batches is None:
             return

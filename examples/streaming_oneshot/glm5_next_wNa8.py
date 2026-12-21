@@ -1,9 +1,14 @@
-"""Stream GLM-5.3-Flash calibration and mixed W4A8/W8A8 RTN quantization.
+"""Stream GLM-5.3-Flash calibration and mixed W4A8/W8A8 quantization.
 
 This example uses the out-of-core :func:`streaming_oneshot` frontend. Packed
 routed experts are linearized by the frontend before recipe targets are resolved.
 Routed expert projections use W4A8, while selected attention and dense/shared MLP
-projections use W8A8.
+projections use W8A8. RTN is used by default; pass
+``--use-gptq-quantization`` to use GPTQ with the same target selection.
+``--no-use-imatrix`` switches the weight observer from ``imatrix_mse`` to
+plain ``mse`` for experiments that intentionally exclude imatrix.
+Routed experts can be distributed across multiple CUDA devices with
+``--expert-parallel-devices``.
 KDA/indexer parameters, norms, embeddings, heads, and the visual branch remain
 in their source dtype. The text config must provide a non-empty
 ``linear_attn_config.kda_layers`` layout with valid layer indices; missing or
@@ -18,12 +23,22 @@ Example::
         --text-calibration-samples 256 \
         --num-calibration-samples 256 \
         --output-dir /models/GLM-5.3-Flash-WNA8
+
+For GPTQ with four expert-parallel owners::
+
+    python examples/streaming_oneshot/glm5_next_wNa8.py \
+        --model-id /models/GLM-5.3-Flash-BF16 \
+        --dataset-id lmms-lab/flickr30k \
+        --num-calibration-samples 128 \
+        --use-gptq-quantization \
+        --expert-parallel-devices cuda:0 cuda:1 cuda:2 cuda:3 \
+        --output-dir /models/GLM-5.3-Flash-WNA8-GPTQ-EP4
 """
 
 from __future__ import annotations
 
 import argparse
-import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -41,11 +56,19 @@ from transformers import (
     AutoProcessor,
 )
 
-from datasets import load_dataset
-from llmcompressor.modeling.glm5_next import attach_mtp_layer
+from llmcompressor.datasets import (
+    build_calibration_messages,
+    load_calibration_datasets,
+)
+from llmcompressor.modifiers.gptq import GPTQModifier
 from llmcompressor.modifiers.quantization import QuantizationModifier
-from llmcompressor.modifiers.transform.imatrix import IMatrixGatherer
-from llmcompressor.streaming import streaming_oneshot
+from llmcompressor.streaming import WeightMap, streaming_oneshot
+from llmcompressor.utils import ImatrixFallbackStats
+from llmcompressor.utils.fusion_backend import (
+    KDA_WINDOW_TOKENS_ENV,
+    load_fusion_provider,
+    native_kda_workspace_bytes,
+)
 
 
 def positive_int(value: str) -> int:
@@ -53,136 +76,6 @@ def positive_int(value: str) -> int:
     if parsed <= 0:
         raise argparse.ArgumentTypeError("value must be a positive integer")
     return parsed
-
-
-def _is_local_json(value: str) -> bool:
-    path = Path(value).expanduser()
-    return path.is_file() or path.suffix.lower() in {".json", ".jsonl"}
-
-
-def _load_dataset(source: str, split: str, samples: int):
-    if _is_local_json(source):
-        return load_dataset("json", data_files=source, split=f"train[:{samples}]")
-    return load_dataset(source, split=f"{split}[:{samples}]")
-
-
-def load_calibration_dataset(
-    sources: list[str], split: str, samples: int, seed: int
-):
-    if samples < len(sources):
-        raise ValueError(
-            "num-calibration-samples must be at least the number of dataset sources"
-        )
-    base, remainder = divmod(samples, len(sources))
-    parts = []
-    for index, source in enumerate(sources):
-        count = base + (index < remainder)
-        part = _load_dataset(source, split, count).shuffle(seed=seed)
-        parts.append(part)
-    if len(parts) == 1:
-        return parts[0]
-    from datasets import concatenate_datasets
-
-    columns = [tuple(part.column_names) for part in parts]
-    if any(value != columns[0] for value in columns[1:]):
-        raise ValueError(f"Calibration sources have different columns: {columns}")
-    return concatenate_datasets(parts)
-
-
-def _caption_text(example: dict[str, Any]) -> str:
-    caption = example.get("caption", "")
-    if isinstance(caption, (list, tuple)):
-        caption = caption[0] if caption else ""
-    return str(caption)
-
-
-def _image_as_data_url(image: Any) -> str:
-    import base64
-    from io import BytesIO
-
-    buffered = BytesIO()
-    if hasattr(image, "convert"):
-        image = image.convert("RGB")
-    image.save(buffered, format="PNG")
-    encoded_image = base64.b64encode(buffered.getvalue()).decode("utf-8")
-    return f"data:image/png;base64,{encoded_image}"
-
-
-def _multimodal_messages(example: dict[str, Any]) -> list[dict[str, Any]]:
-    return [
-        {
-            "role": "user",
-            "content": [
-                {"type": "image", "url": _image_as_data_url(example["image"])},
-                {"type": "text", "text": "What does the image show?"},
-            ],
-        },
-        {
-            "role": "assistant",
-            "content": [{"type": "text", "text": _caption_text(example)}],
-        },
-    ]
-
-
-def _normalize_text_content(content: Any) -> list[dict[str, str]]:
-    if isinstance(content, str):
-        return [{"type": "text", "text": content}]
-    if isinstance(content, dict):
-        content = [content]
-
-    normalized = []
-    if not isinstance(content, (list, tuple)):
-        return normalized
-    for item in content:
-        if isinstance(item, str):
-            normalized.append({"type": "text", "text": item})
-        elif isinstance(item, dict):
-            if item.get("type") == "text":
-                normalized.append({"type": "text", "text": str(item.get("text", ""))})
-            elif "text" in item:
-                normalized.append({"type": "text", "text": str(item["text"])})
-    return normalized
-
-
-def _format_text_example(example: dict[str, Any]) -> list[dict[str, Any]]:
-    messages = example.get("messages")
-    if messages is None:
-        text = example.get("text")
-        if text is None:
-            raise ValueError("Text calibration records must contain messages or text")
-        return [{"role": "user", "content": [{"type": "text", "text": str(text)}]}]
-
-    formatted = []
-    for message in messages:
-        if not isinstance(message, dict) or "role" not in message:
-            continue
-        formatted.append(
-            {
-                "role": message["role"],
-                "content": _normalize_text_content(message.get("content", "")),
-            }
-        )
-    return formatted
-
-
-def _build_calibration_messages(
-    example: dict[str, Any], text_example: dict[str, Any] | None
-) -> list[dict[str, Any]]:
-    if "image" in example and example["image"] is not None:
-        messages = _multimodal_messages(example)
-    elif "messages" in example:
-        messages = _format_text_example(example)
-    elif "text" in example:
-        messages = _format_text_example(example)
-    elif "input_ids" in example:
-        return example
-    else:
-        raise ValueError(
-            "Calibration examples must contain image, messages, text, or input_ids"
-        )
-    if text_example is not None and "image" in example:
-        messages.extend(_format_text_example(text_example))
-    return messages
 
 
 def preprocess_calibration(
@@ -195,9 +88,10 @@ def preprocess_calibration(
 ) -> dict[str, Any]:
     if "input_ids" in example:
         return example
-    messages = _build_calibration_messages(
+    messages = build_calibration_messages(
         example,
         text_examples[index % len(text_examples)] if text_examples else None,
+        image_format="url",
     )
     if "image" in example and example["image"] is not None:
         return dict(
@@ -205,9 +99,11 @@ def preprocess_calibration(
                 messages,
                 tokenize=True,
                 return_dict=True,
-                padding=False,
-                max_length=max_sequence_length,
-                truncation=True,
+                processor_kwargs={
+                    "padding": False,
+                    "max_length": max_sequence_length,
+                    "truncation": True,
+                },
             )
         )
     text = processor.tokenizer.apply_chat_template(
@@ -240,6 +136,81 @@ def _config_value(config, key):
     if isinstance(config, dict):
         return config.get(key)
     return getattr(config, key, None)
+
+
+def _native_kda_runtime_bytes(config, sequence_length: int) -> int:
+    text_config = _config_value(config, "text_config") or config
+    linear_config = _config_value(text_config, "linear_attn_config")
+    num_heads = _config_value(linear_config, "num_heads")
+    head_dim = _config_value(linear_config, "head_dim")
+    if not isinstance(num_heads, int) or not isinstance(head_dim, int):
+        raise ValueError("GLM-5.3 KDA config must define num_heads and head_dim")
+    return native_kda_workspace_bytes(
+        sequence_length,
+        num_heads,
+        head_dim,
+        head_dim,
+    )
+
+
+def _resolve_kda_backend(
+    requested: str,
+    *,
+    required_bytes: int,
+    usable_bytes: int | None,
+    fusion_available: bool,
+    fla_available: bool,
+) -> str:
+    oversized = usable_bytes is not None and required_bytes > usable_bytes
+    if requested == "auto" and not oversized:
+        return "auto"
+    if requested == "auto":
+        if fusion_available:
+            return "fusion"
+        return "torch"
+    if oversized and requested not in {"fusion", "fla", "torch"}:
+        raise RuntimeError(
+            f"KDA backend {requested!r} has an estimated "
+            f"{required_bytes / 2**30:.2f} GiB runtime working set, exceeding "
+            f"the available {usable_bytes / 2**30:.2f} GiB; use fusion, fla, "
+            "or the state-preserving torch window backend"
+        )
+    if requested == "fusion" and not fusion_available:
+        raise RuntimeError("KDA backend 'fusion' is unavailable")
+    if requested == "fla" and not fla_available:
+        raise RuntimeError("KDA backend 'fla' is unavailable")
+    return requested
+
+
+def _fla_kda_available() -> bool:
+    try:
+        from fla.ops.kda import chunk_kda, fused_recurrent_kda
+    except Exception:
+        return False
+    return callable(chunk_kda) and callable(fused_recurrent_kda)
+
+
+def _configure_kda_backend(config, args) -> tuple[str, int, int | None]:
+    required = _native_kda_runtime_bytes(config, args.max_sequence_length)
+    device = torch.device(args.device)
+    usable = None
+    if device.type == "cuda" and torch.cuda.is_available():
+        free = int(torch.cuda.mem_get_info(device)[0])
+        usable = free
+    resolved = _resolve_kda_backend(
+        args.kda_backend,
+        required_bytes=required,
+        usable_bytes=usable,
+        fusion_available=load_fusion_provider() is not None,
+        fla_available=_fla_kda_available(),
+    )
+    os.environ["LLMCOMPRESSOR_KDA_BACKEND"] = resolved
+    if args.kda_window_tokens is not None:
+        os.environ[KDA_WINDOW_TOKENS_ENV] = str(args.kda_window_tokens)
+    if resolved == "fla":
+        os.environ["LLMCOMPRESSOR_DISABLE_TRITON"] = "0"
+        os.environ["CT_ENFORCE_EAGER"] = "1"
+    return resolved, required, usable
 
 
 def build_ignores(config) -> list[str]:
@@ -281,9 +252,7 @@ def main() -> None:
     parser.add_argument("--model-id", type=Path, required=True)
     parser.add_argument("--dataset-id", nargs="+", default=["lmms-lab/flickr30k"])
     parser.add_argument("--dataset-split", default="test")
-    parser.add_argument(
-        "--text-dataset-id", default="HuggingFaceH4/ultrachat_200k"
-    )
+    parser.add_argument("--text-dataset-id", default="HuggingFaceH4/ultrachat_200k")
     parser.add_argument("--text-dataset-split", default="train_sft")
     parser.add_argument("--text-calibration-samples", type=int, default=0)
     parser.add_argument("--num-calibration-samples", type=positive_int, default=32)
@@ -293,6 +262,34 @@ def main() -> None:
     parser.add_argument("--work-dir", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument(
+        "--kda-backend",
+        choices=("auto", "default", "fusion", "fla", "torch", "fla_reference"),
+        default="auto",
+        help=(
+            "KDA execution backend. Auto selects a bounded backend when the "
+            "native chunk workspace exceeds current device headroom."
+        ),
+    )
+    parser.add_argument(
+        "--kda-window-tokens",
+        type=positive_int,
+        default=None,
+        help=(
+            "Optional ceiling for state-preserving native KDA windows. The "
+            "default derives the window from live device memory."
+        ),
+    )
+    parser.add_argument(
+        "--expert-parallel-devices",
+        nargs="+",
+        help="Expert owner devices, e.g. cuda:0 cuda:1; first must match --device.",
+    )
+    parser.add_argument(
+        "--expert-parallel-token-budget",
+        default="auto",
+        help="Per-owner routed token ceiling, or auto for memory-based capacities.",
+    )
     parser.add_argument(
         "--use-float32-scale-dtype", action=argparse.BooleanOptionalAction
     )
@@ -318,34 +315,87 @@ def main() -> None:
         action=argparse.BooleanOptionalAction,
         default=False,
     )
+    parser.add_argument(
+        "--async-save",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Overlap checkpoint writes with computation. Defaults to enabled for "
+            "EP runs unless --checkpoint-progress is set."
+        ),
+    )
+    parser.add_argument(
+        "--use-gptq-quantization",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Use GPTQ instead of RTN for the selected targets.",
+    )
+    parser.add_argument(
+        "--propagate-error",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Control updated-weight propagation for GPTQ; RTN keeps the default "
+            "calibration-output reuse behavior."
+        ),
+    )
+    parser.add_argument(
+        "--use-imatrix",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Use the imatrix_mse weight observer. Disable with --no-use-imatrix "
+            "to run plain MSE/GPTQ without imatrix."
+        ),
+    )
     args = parser.parse_args()
     if args.batch_size != 1:
         parser.error("GLM-5.3 multimodal calibration requires --batch-size 1")
     if args.text_calibration_samples < 0:
         parser.error("--text-calibration-samples must be non-negative")
+    if args.async_save is None:
+        args.async_save = (
+            bool(args.expert_parallel_devices) and not args.checkpoint_progress
+        )
+    if args.checkpoint_progress and args.async_save:
+        parser.error("--async-save cannot be combined with --checkpoint-progress")
+    if args.expert_parallel_token_budget != "auto":
+        try:
+            args.expert_parallel_token_budget = int(args.expert_parallel_token_budget)
+        except ValueError:
+            parser.error("--expert-parallel-token-budget must be auto or an integer")
+        if args.expert_parallel_token_budget <= 0:
+            parser.error("--expert-parallel-token-budget must be positive")
 
     config = AutoConfig.from_pretrained(args.model_id, local_files_only=True)
+    kda_backend, kda_required, kda_usable = _configure_kda_backend(config, args)
+    if kda_backend != args.kda_backend:
+        print(
+            "Selected KDA backend "
+            f"{kda_backend!r}: native estimate={kda_required / 2**30:.2f} GiB, "
+            "usable="
+            + (f"{kda_usable / 2**30:.2f} GiB" if kda_usable is not None else "unknown")
+        )
+    from llmcompressor.modeling.glm5_next import (
+        attach_mtp_layer,
+        prepare_streaming_moe,
+    )
+
     ignores = build_ignores(config)
     processor = AutoProcessor.from_pretrained(
         args.model_id,
         local_files_only=True,
     )
     tokenizer = processor.tokenizer
-    dataset = load_calibration_dataset(
+    dataset, text_examples = load_calibration_datasets(
         args.dataset_id,
         args.dataset_split,
+        args.text_dataset_id,
+        args.text_dataset_split,
         args.num_calibration_samples,
+        args.text_calibration_samples if args.text_dataset_id else 0,
         args.seed,
     )
-    text_examples = []
-    if args.text_dataset_id and args.text_calibration_samples:
-        text_dataset = load_calibration_dataset(
-            [args.text_dataset_id],
-            args.text_dataset_split,
-            args.text_calibration_samples,
-            args.seed,
-        )
-        text_examples = list(text_dataset)
     dataset = dataset.map(
         preprocess_calibration,
         with_indices=True,
@@ -362,13 +412,14 @@ def main() -> None:
         collate_fn=data_collator,
     )
     scale_dtype = torch.float32 if args.use_float32_scale_dtype else None
+    weight_observer = "imatrix_mse" if args.use_imatrix else "mse"
     weights_args_4 = QuantizationArgs(
         num_bits=4,
         type=QuantizationType.INT,
         strategy=QuantizationStrategy.CHANNEL,
         symmetric=True,
         dynamic=False,
-        observer="imatrix_mse",
+        observer=weight_observer,
         scale_dtype=scale_dtype,
     )
     weights_args_8 = QuantizationArgs(
@@ -377,7 +428,7 @@ def main() -> None:
         strategy=QuantizationStrategy.CHANNEL,
         symmetric=True,
         dynamic=False,
-        observer="imatrix_mse",
+        observer=weight_observer,
         scale_dtype=scale_dtype,
     )
     activation_args = QuantizationArgs(
@@ -416,44 +467,48 @@ def main() -> None:
         ),
     }
 
-    recipe = [
-        IMatrixGatherer(ignore=ignores),
-        QuantizationModifier(config_groups=schemes, ignore=ignores),
-    ]
+    modifier_type = GPTQModifier if args.use_gptq_quantization else QuantizationModifier
+    recipe = [modifier_type(config_groups=schemes, ignore=ignores)]
+
+    text_config = config.get_text_config()
+    mtp_prefix = f"model.language_model.layers.{text_config.num_hidden_layers}."
+    has_mtp = getattr(text_config, "num_nextn_predict_layers", 0) and any(
+        name.startswith(mtp_prefix) for name in WeightMap.from_checkpoint(args.model_id)
+    )
 
     def model_factory(model_config):
         # GLM5 Next is registered as a vision-language model in Transformers;
         # AutoModelForCausalLM does not know this configuration class.
         model = AutoModelForImageTextToText.from_config(model_config)
-        text_config = getattr(model_config, "text_config", model_config)
-        mtp_count = getattr(text_config, "num_nextn_predict_layers", 0)
-        index_path = args.model_id / "model.safetensors.index.json"
-        if mtp_count and index_path.is_file():
-            index = json.loads(index_path.read_text(encoding="utf-8"))
-            prefix = f"model.language_model.layers.{text_config.num_hidden_layers}."
-            if any(name.startswith(prefix) for name in index.get("weight_map", {})):
-                attach_mtp_layer(model, str(args.model_id))
+        if has_mtp:
+            attach_mtp_layer(model)
+        prepare_streaming_moe(model)
         return model
 
-    streaming_oneshot(
-        model=args.model_id,
-        model_config=config,
-        model_factory=model_factory,
-        dataset=calibration_dataloader,
-        tokenizer=tokenizer,
-        recipe=recipe,
-        output_dir=args.output_dir,
-        work_dir=args.work_dir,
-        num_calibration_samples=args.num_calibration_samples,
-        max_seq_length=args.max_sequence_length,
-        batch_size=args.batch_size,
-        seed=args.seed,
-        device=args.device,
-        moe_calibrate_all_experts=args.moe_calibrate_all_experts,
-        checkpoint_progress=args.checkpoint_progress,
-        overwrite_output=args.overwrite_output,
-        pack_to_int8=True,
-    )
+    with ImatrixFallbackStats():
+        streaming_oneshot(
+            model=args.model_id,
+            model_config=config,
+            model_factory=model_factory,
+            dataset=calibration_dataloader,
+            tokenizer=tokenizer,
+            recipe=recipe,
+            output_dir=args.output_dir,
+            work_dir=args.work_dir,
+            num_calibration_samples=args.num_calibration_samples,
+            max_seq_length=args.max_sequence_length,
+            batch_size=args.batch_size,
+            seed=args.seed,
+            device=args.device,
+            moe_calibrate_all_experts=args.moe_calibrate_all_experts,
+            expert_parallel_devices=args.expert_parallel_devices,
+            expert_parallel_token_budget=args.expert_parallel_token_budget,
+            checkpoint_progress=args.checkpoint_progress,
+            async_save=args.async_save,
+            propagate_error=args.propagate_error,
+            overwrite_output=args.overwrite_output,
+            pack_to_int8=True,
+        )
 
 
 if __name__ == "__main__":

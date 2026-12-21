@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 import torch
@@ -14,10 +15,12 @@ from llmcompressor.streaming import (
     quantize_streaming,
 )
 from llmcompressor.streaming.finalize import (
+    _publish_state_path,
     _validate_quantized_module_weights,
     _validate_transformers_config,
+    _write_publish_state,
 )
-from tests.llmcompressor.streaming.test_quantize import prepare, scheme
+from tests.llmcompressor.streaming.test_quantize import TwoLayer, prepare, scheme
 
 
 def test_finalize_builds_index_config_and_preserves_auxiliary_files(tmp_path):
@@ -311,4 +314,98 @@ def test_finalize_copy_auxiliary_directory_when_destination_already_exists(
     assert (output2 / "custom_module" / "custom.py").is_file()
 
 
+def test_publish_state_recovers_after_output_was_backed_up(tmp_path):
+    checkpoint, artifacts, _, _ = prepare(tmp_path)
+    staging = tmp_path / "staging"
+    quantize_streaming(
+        checkpoint=checkpoint,
+        artifact_dir=artifacts,
+        staging_dir=staging,
+        schemes={"layers.0": scheme()},
+        target_dtype=torch.float32,
+    )
+    for shard in (staging / "shards").glob("*.safetensors"):
+        os.replace(shard, staging / shard.name)
+    os.replace(staging / "state", staging / ".streaming-state")
+    (staging / "shards").rmdir()
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "old.txt").write_text("old", encoding="utf-8")
+    backup = tmp_path / "replaced-output"
+    os.replace(output, backup)
+    state_path = _publish_state_path(staging)
+    _write_publish_state(
+        state_path,
+        phase="backed_up",
+        staging=str(staging),
+        output=str(output),
+        backup=str(backup),
+    )
 
+    result = finalize_streaming_checkpoint(
+        checkpoint=checkpoint,
+        artifact_dir=artifacts,
+        staging_dir=staging,
+        output_dir=output,
+        publish_in_place=True,
+        overwrite_output=True,
+        validate_config=False,
+    )
+
+    assert result == output
+    assert (output / "FINALIZED").is_file()
+    assert not (output / "old.txt").exists()
+    assert not backup.exists()
+    assert not state_path.exists()
+
+
+
+
+
+@pytest.mark.parametrize("change", ["source", "dataset", "statistics"])
+def test_stage_reuse_requires_matching_calibration(tmp_path, change):
+    from llmcompressor.streaming import ArtifactCompatibilityError, ArtifactStore
+
+    checkpoint, artifacts, _, inputs = prepare(tmp_path)
+    staging = tmp_path / "staging"
+    options = dict(
+        staging_dir=staging, schemes={"layers.0": scheme()}, target_dtype=torch.float32
+    )
+    quantize_streaming(checkpoint=checkpoint, artifact_dir=artifacts, **options)
+    if change == "source":
+        shard = checkpoint / "model-00001-of-00002.safetensors"
+        with safe_open(shard, framework="pt", device="cpu") as file:
+            values = {key: file.get_tensor(key).clone() for key in file.keys()}
+        values["layers.0.bias"].add_(1)
+        save_file(values, shard)
+        os.utime(shard, (1, 1))
+    if change == "statistics":
+        store = ArtifactStore(artifacts)
+        stats = store.load_target_statistics(0)
+        stats["layers.0.gptq_hessian"] = stats["layers.0.gptq_hessian"] * 2
+        store.commit_target(store.load_target_metadata(0), stats)
+    else:
+        artifacts = tmp_path / "other-artifacts"
+        collect_calibration_statistics(
+            model_factory=TwoLayer,
+            checkpoint=checkpoint,
+            artifact_dir=artifacts,
+            calibration_batches=inputs,
+            targets=("layers.0", "layers.1"),
+            recipe={"GPTQModifier": {}},
+            dataset_fingerprint=("d" if change == "dataset" else "c") * 64,
+            algorithms=("gptq", "imatrix"),
+            target_dtype=torch.float32,
+        )
+
+    with pytest.raises(ArtifactCompatibilityError, match="different quantization"):
+        quantize_streaming(checkpoint=checkpoint, artifact_dir=artifacts, **options)
+    with pytest.raises(ArtifactCompatibilityError, match="different run"):
+        finalize_streaming_checkpoint(
+            checkpoint=checkpoint,
+            artifact_dir=artifacts,
+            staging_dir=staging,
+            output_dir=tmp_path / "output",
+            validate_config=False,
+        )
+    assert not (tmp_path / "output").exists()

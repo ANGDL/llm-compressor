@@ -286,7 +286,7 @@ class Modifier(ModifierInterface, HooksMixin):
         pass
 
     def on_sequential_epoch_end(
-        self, state: State, event: Event, modules: list[torch.nn.Module], **kwargs
+        self, state: State, event: Event, modules: dict[str, torch.nn.Module], **kwargs
     ):
         """
         on_sequential_epoch_end is called at the end of a sequential layer
@@ -294,8 +294,8 @@ class Modifier(ModifierInterface, HooksMixin):
 
         :param state: The current state of the model
         :param event: The event that triggered the sequential epoch end
-        :param modules: List of de-duplicated modules which were included in the
-            sequential subgraph
+        :param modules: De-duplicated modules which were included in the
+            sequential subgraph, keyed by their qualified names
         :param kwargs: Additional arguments for the sequential epoch end
         """
         pass
@@ -309,3 +309,19 @@ class Modifier(ModifierInterface, HooksMixin):
         :param kwargs: Additional arguments for the calibration epoch end
         """
         pass
+
+    def estimate_sequential_memory(
+        self, module: torch.nn.Module, num_tokens: int
+    ) -> tuple[int, int] | None:
+        """
+        Estimate the device memory this modifier needs for a module, for
+        `sequential_targets_per_subgraph="auto"`. Called under `disable_onloading()`.
+        Modifiers which need calibration data report None (unknown) unless they
+        override this
+
+        :param module: module belonging to the subgraph being calibrated
+        :param num_tokens: number of calibration tokens, including padding
+        :return: (held, scratch) bytes, or None if unknown. Held memory is kept until
+            the subgraph is compressed, scratch only while the module is compressed
+        """
+        return None if self.requires_calibration_data else (0, 0)

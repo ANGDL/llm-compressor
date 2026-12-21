@@ -171,15 +171,14 @@ class TransformersWeightMaterializer(WeightMaterializer):
         }
         meta_state = self.model.state_dict()
         base_model_prefix = getattr(self.model, "base_model_prefix", None)
-        pending: dict[str, dict[str, Any]] = {}
-        primary_names = []
-
         source_names = list(source.tensor_names())
         if dot_natural_key is not None:
             source_names.sort(key=dot_natural_key)
         else:  # pragma: no cover - Transformers < 5 fallback
             source_names.sort()
 
+        resolved: dict[str, tuple[str, str | None]] = {}
+        fallbacks: dict[str, list[str]] = {}
         for original_name in source_names:
             renamed_name, source_pattern = rename_source_key(
                 original_name,
@@ -196,10 +195,37 @@ class TransformersWeightMaterializer(WeightMaterializer):
                     base_model_prefix,
                     meta_state,
                 )
+            if renamed_name not in meta_state and source_pattern is not None:
+                direct_name, _ = rename_source_key(
+                    original_name,
+                    renamings,
+                    [],
+                    base_model_prefix,
+                    meta_state,
+                )
+                if direct_name in meta_state:
+                    fallbacks.setdefault(direct_name, []).append(original_name)
             if renamed_name not in meta_state:
                 renamed_name = original_name
                 source_pattern = None
+            resolved[original_name] = renamed_name, source_pattern
 
+        # A linearized expert can have both prefixed and unprefixed keys.
+        # Reserve all existing mappings before accepting any fallback, even
+        # when the fallback source sorts before the exact key.
+        if fallbacks:
+            for target, _ in resolved.values():
+                fallbacks.pop(target, None)
+            for target, origins in fallbacks.items():
+                if len(origins) != 1:
+                    raise ValueError(
+                        f"Ambiguous checkpoint fallback for {target!r}: {origins!r}"
+                    )
+                resolved[origins[0]] = target, None
+
+        pending: dict[str, dict[str, Any]] = {}
+        primary_names = []
+        for original_name, (renamed_name, source_pattern) in resolved.items():
             converter = (
                 pattern_to_converter[source_pattern]
                 if source_pattern is not None
@@ -413,13 +439,40 @@ class TransformersWeightMaterializer(WeightMaterializer):
         group = self._groups.get(tensor_name)
         if group is not None and group.transformed:
             return tuple(source.name for source in group.sources)
+        auxiliary = self._renamed_auxiliary_output_name(tensor_name)
+        if auxiliary is not None:
+            return (auxiliary,)
         return (self.materializer.output_tensor_name(tensor_name),)
+
+    def _renamed_auxiliary_output_name(self, tensor_name: str) -> str | None:
+        if tensor_name in self._groups:
+            return None
+        owner, separator, attribute = tensor_name.rpartition(".")
+        if not separator:
+            return None
+        weight = self._groups.get(f"{owner}.weight")
+        if weight is None or not weight.transformed:
+            return None
+        if weight.converter is not None or len(weight.sources) != 1:
+            raise NotImplementedError(
+                "Quantized auxiliary tensors require a pure checkpoint renaming: "
+                f"{tensor_name!r}"
+            )
+        source_name = weight.sources[0].name
+        if not source_name.endswith(".weight"):
+            raise ValueError(
+                f"Quantized source name must end in '.weight': {source_name!r}"
+            )
+        return f"{source_name.removesuffix('.weight')}.{attribute}"
 
     def prepare_output_tensors(
         self, tensor_name: str, tensor: torch.Tensor
     ) -> Mapping[str, torch.Tensor]:
         group = self._groups.get(tensor_name)
         if group is None or not group.transformed:
+            auxiliary = self._renamed_auxiliary_output_name(tensor_name)
+            if auxiliary is not None:
+                return {auxiliary: tensor}
             return self.materializer.prepare_output_tensors(tensor_name, tensor)
         if group.converter is None:
             if len(group.sources) != 1:
@@ -470,13 +523,21 @@ class TransformersWeightMaterializer(WeightMaterializer):
 def apply_transformers_weight_conversions(
     materializer: WeightMaterializer,
     model: nn.Module,
+    *,
+    extra_conversions: Sequence[Any] = (),
 ) -> WeightMaterializer:
     """Wrap a materializer with the conversions registered for ``model``."""
     if isinstance(materializer, TransformersWeightMaterializer):
         return materializer
     if get_model_conversion_mapping is None:
         return materializer
-    conversions = get_model_conversion_mapping(model, None, None)
+    conversions = list(get_model_conversion_mapping(model, None, None))
+    existing = {repr(conversion) for conversion in conversions}
+    conversions.extend(
+        conversion
+        for conversion in extra_conversions
+        if repr(conversion) not in existing
+    )
     if not conversions:
         return materializer
     return TransformersWeightMaterializer(materializer, model, conversions)

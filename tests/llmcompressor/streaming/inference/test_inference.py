@@ -28,6 +28,7 @@ from llmcompressor.streaming import (
     compare_cached_to_recompute,
     load_streaming_model,
 )
+from llmcompressor.streaming.inference.weights import _unpack_int8_from_int32
 from llmcompressor.utils.int4_packing import pack_int4_to_int8
 
 
@@ -50,7 +51,9 @@ def make_model(family="llama", *, tied=False):
     return AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16).eval()
 
 
-def quantized_checkpoint(model, root, *, bits, format_name, mixed=False):
+def quantized_checkpoint(
+    model, root, *, bits, format_name, mixed=False, strategy="channel"
+):
     state = {name: value.detach().clone() for name, value in model.state_dict().items()}
     groups = {}
     for index, (name, module) in enumerate(model.named_modules()):
@@ -64,7 +67,8 @@ def quantized_checkpoint(model, root, *, bits, format_name, mixed=False):
                 num_bits=width,
                 type="int",
                 symmetric=True,
-                strategy="channel",
+                strategy=strategy,
+                group_size=4 if strategy == "group" else None,
             ),
             input_activations=QuantizationArgs(
                 num_bits=8,
@@ -76,7 +80,12 @@ def quantized_checkpoint(model, root, *, bits, format_name, mixed=False):
         )
         groups[name] = scheme
         weight = state.pop(f"{name}.weight")
-        scale = weight.float().abs().amax(-1, keepdim=True) / (2 ** (width - 1) - 1)
+        if strategy == "group":
+            group_size = 4
+            grouped = weight.float().reshape(weight.shape[0], -1, group_size)
+            scale = grouped.abs().amax(-1) / (2 ** (width - 1) - 1)
+        else:
+            scale = weight.float().abs().amax(-1, keepdim=True) / (2 ** (width - 1) - 1)
         scale = scale.clamp_min(1e-6).to(torch.bfloat16)
         compressor = BaseCompressor.get_value_from_registry(format_name)
         values = compressor.compress({"weight": weight, "weight_scale": scale}, scheme)
@@ -160,6 +169,27 @@ def test_native_prefill_decode_generate_and_one_block_residency(tmp_path, family
     assert stream.weights.tensor_reads == reads
     with pytest.raises(RuntimeError, match="closed"):
         stream(ids)
+
+
+def test_bounded_prefetch_reuses_next_decoder_layer(tmp_path):
+    reference = make_model()
+    reference.save_pretrained(tmp_path)
+    ids = torch.tensor([[1, 3, 5, 7]])
+    with load_streaming_model(
+        tmp_path,
+        preload_module_classes=["LlamaDecoderLayer"],
+        prefetch=True,
+        max_prefetch_bytes=16 * 1024**2,
+    ) as stream:
+        actual = stream(ids, use_cache=False)
+        expected = reference(ids, use_cache=False)
+        torch.testing.assert_close(actual.logits, expected.logits, rtol=0, atol=0)
+        report = stream.report()["prefetch"]
+        assert report["submitted_groups"] == 1
+        assert report["hits"] > 0
+        assert report["prepare_seconds"] > 0
+        assert report["pending_groups"] == 0
+        assert report["peak_estimated_bytes"] <= 16 * 1024**2
 
 
 def test_cache_comparison_accepts_replacement_cache_objects():
@@ -291,6 +321,46 @@ def test_mixed_precision_and_explicit_activation_bypass(tmp_path, monkeypatch):
         assert {w["weight_bits"] for w in stream.report()["weights"]} == {None, 4, 8}
         assert stream.report()["activation_mode"] == "dequantized_weights"
         assert torch.isfinite(stream(torch.tensor([[1, 3, 5]])).logits).all()
+
+
+def test_group_quantized_bf16_load_with_a8_prefill(tmp_path):
+    root = tmp_path / "group"
+    model = make_model("qwen3")
+    quantized_checkpoint(
+        model,
+        root,
+        bits=8,
+        format_name="pack-quantized",
+        strategy="group",
+    )
+    ids = torch.tensor([[1, 3, 5, 7]])
+    with load_streaming_model(root) as stream:
+        actual = stream(ids)
+        assert actual.logits.shape == (1, 4, model.config.vocab_size)
+        assert torch.isfinite(actual.logits).all()
+        assert stream.report()["materializations"] > 0
+        assert stream.report()["fast_path_materializations"] > 0
+        assert stream.report()["generic_decode_materializations"] == 0
+
+
+@pytest.mark.parametrize("shape", [(3, 7), (2, 3, 7), (4, 5, 33)])
+def test_int8_byte_view_unpack_matches_reference(shape):
+    from compressed_tensors.compressors.pack_quantized.helpers import (
+        pack_to_int32,
+        unpack_from_int32,
+    )
+
+    values = (
+        torch.arange(torch.tensor(shape).prod(), dtype=torch.int64)
+        .reshape(shape)
+        .remainder(256)
+        .sub(128)
+        .to(torch.int8)
+    )
+    packed = pack_to_int32(values, num_bits=8)
+    expected = unpack_from_int32(packed, 8, torch.Size(shape))
+    actual = _unpack_int8_from_int32(packed, shape)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_forward_failure_unloads_partial_block_and_invalidates_cache(tmp_path):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import sys
+from contextlib import nullcontext
 from functools import wraps
 
 import torch
@@ -13,6 +14,8 @@ from transformers.generation import GenerationMixin
 from transformers.utils import generic as transformers_generic
 from transformers.utils import import_utils
 
+from llmcompressor.modeling.moe.context import moe_calibration_context
+from llmcompressor.modeling.moe.linear_experts import LinearExperts2D
 from llmcompressor.modeling.moe_context import MoECalibrationModule
 
 __all__ = [
@@ -235,6 +238,29 @@ class CalibrationKimiK3SparseMoeBlock(MoECalibrationModule):
         if self.use_latent_moe:
             flat_hidden = self.routed_expert_down_proj(flat_hidden)
 
+        if isinstance(self.experts, LinearExperts2D):
+            calibrate = (
+                moe_calibration_context()
+                if self.calibrate_all_experts
+                else nullcontext()
+            )
+            with calibrate:
+                output = self.experts(flat_hidden, topk_indices, topk_weights)
+        else:
+            output = self._run_native_experts(flat_hidden, topk_indices, topk_weights)
+
+        output = output.to(flat_hidden.dtype)
+        if self.use_latent_moe:
+            if self.routed_expert_norm is not None:
+                output = self.routed_expert_norm(output)
+            output = self.routed_expert_up_proj(output)
+
+        output = output.view(original_shape)
+        if self.shared_experts is not None:
+            output = output + self.shared_experts(residual)
+        return output
+
+    def _run_native_experts(self, flat_hidden, topk_indices, topk_weights):
         output = torch.zeros_like(flat_hidden, dtype=topk_weights.dtype)
         expert_mask = F.one_hot(topk_indices, num_classes=self.num_experts).permute(
             2, 0, 1
@@ -261,13 +287,4 @@ class CalibrationKimiK3SparseMoeBlock(MoECalibrationModule):
                     expert_output * weights.unsqueeze(-1),
                 )
 
-        output = output.to(flat_hidden.dtype)
-        if self.use_latent_moe:
-            if self.routed_expert_norm is not None:
-                output = self.routed_expert_norm(output)
-            output = self.routed_expert_up_proj(output)
-
-        output = output.view(original_shape)
-        if self.shared_experts is not None:
-            output = output + self.shared_experts(residual)
         return output

@@ -1,6 +1,8 @@
 # Streaming PTQ
 
-Streaming PTQ quantizes one sequential model target at a time. It preserves the
+Streaming PTQ quantizes one sequential model target group at a time. The default
+group contains one target, while compatible recipes may group consecutive traced
+targets when their combined working set fits admission. It preserves the
 Modifier lifecycle and output format of `oneshot()` without requiring the full
 uncompressed model to remain resident on the execution device.
 
@@ -15,12 +17,138 @@ generation, use the separate
 [streaming reference inference entry point](streaming_inference.md).
 It reuses native Transformers inference and Accelerate weight offload.
 
+## Transformers compatibility
+
+Models used for compression must not be loaded with Hugging Face Hub kernels.
+Transformers 5.25 enables those kernels by default in `from_pretrained`, which
+can reject meta-device loads and replace forwards or weight layouts before
+compression hooks are installed. Use `load_context` for checkpoint loading;
+it defaults to `use_kernels=False`. An explicit caller override is respected,
+but enabling kernels is not a supported compression configuration.
+
+Streaming prepares its meta model and disables HF kernels before tracing and
+residency wrappers. This preparation is a one-time operation, not a context
+manager around each calibration batch. Resetting a previously kernelized model
+cannot guarantee reversal of load-time weight swizzling; reload it with kernels
+disabled instead.
+
+Sequential lifecycle callbacks receive modules keyed by qualified model names.
+Streaming converts its resident module windows at that boundary using a weak
+topology index, without rescanning the complete model on each update. Its
+persistent quantization configuration and owner-local hook registries remain
+separate from upstream's calibration-aware observer resolution.
+
+The release dependency range is Transformers 5.24–5.25. Model-specific adapters
+for newer APIs do not imply general support for every model on that version.
+In particular, disabling Hub kernels does not disable an installed package
+fallback such as FLA inside a decorated KDA function. Selecting the explicit
+GLM `torch` backend still requires the original Torch reference adapter.
+
+Optional precompiled operators have versioned call contracts independent of
+internal observer signatures. The `imatrix_search` version-1 provider payload
+retains an unused `triton_error_buffer=0.0` compatibility field even though
+upstream removed it from the internal grid search. Only provider calls receive
+that field; Torch and native fallback calls use the new signature. This does
+not restore the removed Triton patience algorithm, disable provider selection,
+or change the configured runtime.
+
+Provider availability is not proof of native execution. A supported invocation
+logs the selected operator and implementation. When installed providers reject
+a CUDA invocation in `auto` mode, the dispatch bridge warns once for that
+operator and parameter combination before retaining the internal fallback.
+This reports scalar search options without reading tensor contents.
+
+### DeepSeek V4 and Qwen3.8 Flash Next examples
+
+In `examples/streaming_oneshot/deepseek_v4_wNa8.py`, both `--quant-mode w4a8`
+and `--quant-mode wna8` use dynamic, symmetric INT8 activations per token.
+In mixed mode this applies to both the INT4 expert group and the INT8 group.
+
+For Qwen3.8 Flash Next, use `examples/streaming_oneshot/qwen38_flash_next_wna8.py`.
+The previous `qwen38_flash_next_w8a8.py` command runs the same implementation
+with the same arguments. Both entry points default to W8A8 and accept
+`--w4a8` for mixed precision. Both restore the source tokenizer files after
+saving the processor.
+
+### Qwen3-Omni Thinking checkpoints
+
+`examples/streaming_oneshot/qwen3_omni_w8a8.py` supports Qwen3-Omni Thinking
+checkpoints whose text MoE weights are stored as 2D per-expert tensors such as
+`thinker.model.layers.<layer>.mlp.experts.<expert>.up_proj.weight`. Streaming
+linearizes the meta model before tracing. Its Transformers materializer first
+tries the registered fused-MoE conversion and then retries the registered
+renaming-only path when the fused target is absent from the linearized model.
+This preserves the checkpoint names for publication while loading the tensors
+into `thinker.model.language_model.layers.*`. The W8A8 recipe excludes
+`mlp.gate` routers even when the model implements them as linear layers.
+
+The renaming-only fallback applies only when a converter matched and its
+target is missing. Existing mappings take precedence across the entire
+checkpoint. For example, if both `model.layers.0.mlp.experts.0.up_proj.weight`
+and `layers.0.mlp.experts.0.up_proj.weight` are present and the model expects
+the prefixed key, streaming loads the prefixed weight and preserves the
+shorter key separately. If multiple fallback keys compete for an otherwise
+unmapped parameter, streaming reports the target and candidate keys before
+loading weights.
+
+To calibrate with both images and text, pass the sources together and use
+`--batch-size 1`. For example, pair Flickr30k captions with local chat records.
+
+```bash
+python examples/streaming_oneshot/qwen3_omni_w8a8.py \
+    --model-id /models/Qwen3-Omni-30B-A3B-Thinking \
+    --output-dir ./qwen3-omni-w8a8 \
+    --dataset-id lmms-lab/flickr30k ./calibration.jsonl \
+    --dataset-split test train \
+    --num-calibration-samples 256 --max-sequence-length 2048 --batch-size 1
+```
+
+The example pairs each image row with a text-only row in one conversation.
+It puts supplementary system instructions first and appends the other text
+turns after the image conversation. This keeps `pixel_values` and
+`image_grid_thw` present in every batch of a single traced plan. The text
+shares the image context and sequence length budget. Increase
+`--max-sequence-length` if truncation removes image tokens or cuts off the
+supplementary text.
+
+`--num-calibration-samples` limits conversations. With enough data, the
+command above uses 256 image rows and 256 text rows. The example alternates
+sources within each modality and cycles the shorter list until the longer
+one is exhausted. It also separates rows with empty or missing images in a
+mixed source. Image-only runs need no supplementary text. Text-only runs
+can use larger batches. For image rows, supply `image` or `images` with a
+`caption`, a `text` prompt, or chat `messages` containing one image placeholder
+per image. Text-only JSONL rows can contain `text` or `messages`.
+
+The example currently covers single-device streaming PTQ. Owner-local expert
+parallel execution is available through the general pretrained streaming API,
+but this Qwen3-Omni example does not expose or validate an expert-parallel
+configuration. End-to-end deployment validation for a quantized Qwen3-Omni
+Thinking checkpoint remains pending.
+
+The DeepSeek-V4.1, GLM-5.3-Flash, and Qwen3.8/Qwen4 streaming examples install
+`ImatrixFallbackStats` around `streaming_oneshot`. The quantization modifier
+registers the current sequential group's full module names before observers
+validate importance, and the context manager prints a final summary grouped as
+`no importance data available`, `all zeros`, and `other`. A `no importance`
+entry means at least one module had no calibration importance and its weight
+scale search used uniform MSE instead of the measured importance weights. This
+is a quantization-quality diagnostic, separate from native-provider selection:
+verify the selected `imatrix_search` implementation from the provider log
+independently.
+
+Current iMatrix defaults (`grid=100`, `norm=2.8`, and magnitude normalization)
+require a provider supporting that mathematical objective. The older P800
+integer-norm, 32-candidate kernel cannot be enabled by casting the norm or
+silently reducing the grid. Use an updated native provider and verify its
+selection log; unsupported inputs must continue to use the reference path.
+
 ## Design goals
 
 The pretrained streaming path must satisfy these invariants:
 
-1. Only the current sequential target is resident on the execution device.
-2. All weights in the current target remain resident for its complete
+1. Only the current sequential target group is resident on the execution device.
+2. All weights in the current target group remain resident for its complete
    calibration, Modifier update, propagation, compression, and save lifecycle.
 3. In normal mode, complete activation boundaries remain in CPU memory. Recovery
    mode may persist them on disk, but stages only one batch through CPU. The
@@ -28,7 +156,7 @@ The pretrained streaming path must satisfy these invariants:
 4. Each calibration and propagation forward transfers exactly one boundary
    batch from CPU to the execution device. The number of stored samples must not
    increase execution-device residency.
-5. At most one next target is materialized in CPU memory.
+5. At most one next target group is materialized in CPU memory.
 6. Checkpoint decoding and casting finish before a prepared target enters the
    execution-device transfer boundary.
 7. Model mutation and forward execution remain on the main thread.
@@ -49,10 +177,106 @@ The design deliberately separates four concerns:
 | Activation boundaries | `BoundaryActivationStore` | Owns complete normal-mode boundaries on CPU and serves one batch at a time |
 | Output persistence | Direct or recovery writer | Owns independent CPU snapshots |
 
+In-memory boundary deduplication narrows candidates by dtype, shape, and sampled
+values before checking full tensor equality. This reduces comparison work when
+an expert-parallel boundary contains many same-shaped routing and activation
+tensors. Equal outputs can reuse carried CPU snapshots directly.
+
 The subgraph working set includes checkpoint-backed modules called directly and
 modules obtained through FX `get_attr` nodes and passed to another module (for
 example, an embedding passed to an MTP layer). These dependencies are loaded for
 the same lifecycle as the target and restored to meta afterward.
+Module-valued `get_attr` dependencies are rebound from the model in each consuming
+partition. Their weights belong to that partition's working set, so activation
+boundaries contain data while module state follows the target weight lifecycle.
+These module dependencies also participate in sequential ownership and runtime
+admission, keeping them scoped to their consuming partitions.
+
+Calibration batches preserve their native Python numeric metadata, including image
+dimensions, frame counts, and floating-point coefficients. These values and tensor
+lengths may vary between samples while their types and container structure stay
+fixed. Boolean flags, string modes, and optional input presence must remain
+consistent. If tracing specializes a branch using numeric metadata, that input's
+numeric values must also remain fixed; the streaming adapter rejects a mismatched
+batch before executing its traced prefix. Input fingerprints still include the
+actual metadata values, so changing calibration data invalidates cached results.
+
+Next-target prefetch estimates the device working set from the current activation
+boundary. Before installing the next target, the pipeline recomputes its requirement
+from the actual input boundary and modifier state. If the requirement grew, it
+reserves the additional capacity while retaining the prefetch reservation. A
+capacity failure releases the prepared weights and reservations before target
+execution.
+
+Expert propagation output staging uses the same admission model. It starts with no
+fixed device-sized pool, measures each output's backing storage, and grows its
+reservation when the pending batch cannot hold the next output. The growth target
+tries to retain the pending outputs plus two outputs of the current size, subject
+to `max_outputs` and the device budget. If that reservation cannot be admitted,
+the batch is flushed and the current output is retried against the remaining
+capacity; only an output that cannot fit by itself is copied directly to CPU.
+This keeps the policy independent of a model-specific absolute threshold and
+allows larger Qwen or DeepSeek batches to use the capacity their actual outputs
+require.
+Packed D2H byte buffers stay within signed 32-bit indexing. Larger retained
+batches use separate pinned tensors in their native dtypes, preserving aliases,
+the total host reservation, and the selected stream without creating an oversized
+artificial byte tensor. Both layouts first attempt a full-size asynchronous D2H
+copy on the selected stream. For the CUDA-compatible XPU backend, contiguous,
+same-dtype copies to pinned storage use the active Kunlun runtime directly and
+check its submission return code. Strided, autograd-tracked, and lazy
+conjugate/negative views
+retain PyTorch dispatch with runtime error-state checking: some vendor builds
+return from `copy_` without raising a rejected-copy error.
+If a copy larger than 256 MiB is rejected with CUDA status 1 or 999, it is retried
+in asynchronous chunks of at most 256 MiB on the same stream, preserving tensor
+dtypes, strided values, aliases, reservations, and staging lifetimes. The transfer
+retains source and pinned buffers until its event completes, including direct
+runtime submissions that bypass PyTorch's host-allocator event recording.
+This is a conservative retry size, not a hardware limit or a runtime root-cause fix.
+Successful copies are not split; NVIDIA and other backends retain their normal
+full-size asynchronous copy path. Pending errors, other error codes, failed
+chunks, and completion-event errors propagate rather than being suppressed.
+Copies without a selected stream remain blocking. The packed-buffer indexing
+limit is a separate constraint.
+The retry decision is made for each copy: a rejection does not switch future
+copies permanently to chunks. The warning is deduplicated and must not be used
+as a retry counter. Rejected submissions and chunk dispatch add overhead; this
+compatibility path is not a throughput guarantee.
+Expert output batches currently wait for their completion event before publishing
+CPU outputs. Asynchronous submission therefore does not establish overlap between
+an owner's output flush and its subsequent computation. Flush timing includes
+allocation, submission, queued work, event waiting, and output consumption, not
+just DMA time. Owner-local expert parallelism also does not distribute ordinary
+non-expert boundaries across all owner devices.
+Owners still execute independently, and checkpoint writing remains asynchronous.
+Integer checkpoint compression runs on each resident module's original device
+using the existing compressor; it does not stage quantization on CPU and copy
+integer weights back to the accelerator.
+
+### Indexed Expert Output Projection
+
+Owner-local resident windows can avoid offloading unused rows of a full expert
+output. This matters when calibration runs every expert on the full input, but
+the next traced boundary only indexes the rows selected by routing. Eligible
+passthrough outputs are indexed on their owner before D2H; the next boundary
+receives those selected values instead of transferring the full output back to
+the primary device.
+
+All calibration forwards still receive their original input rows. Routing is
+evaluated on the primary device using the original traced operations, and the
+consumer retains its original weighting and accumulation order. Projection does
+not approximate routing or reassociate reductions. Split dispatches restore the
+original selected-row order, including duplicate indices. Logical output shapes
+remain available for token admission, while byte admission counts the physical
+selected values.
+
+This optimization applies to in-memory frontiers with independent expert windows.
+Outputs with other consumers or escaping aliases keep the normal transfer path.
+Unsupported routing metadata, insufficient route-cache admission, or insufficient
+owner staging capacity also retain full outputs. Checkpoint-progress execution
+and ordinary non-EP streaming remain unchanged. Reducing transfer volume does not
+establish full non-expert parallelism or compute/copy overlap.
 
 ## Class model
 
@@ -218,16 +442,19 @@ implementation. Cast and DeepSeek-V4 materializers implement the same CPU-only
 
 The class contracts fix the following ownership decisions:
 
-1. `SubgraphPrefetcher` always calls `prepare` for CPU. Its `submit` method has
-   no device argument and owns at most one future.
+1. `SubgraphPrefetcher` always calls `prepare` for CPU and owns at most one
+   future. CUDA mode may attach a bounded transfer reservation and one
+   persistent per-device copy stream to that future.
 2. The pipeline reserves host memory before `submit`. Ownership of that
    reservation moves to the prefetch task and then to
    `PreparedSubgraphWeights`; every failure path closes it.
-3. `PreparedSubgraphWeights.move_to(device)` is the only pipeline-facing weight
-   transfer method. It iterates through its `PreparedTargetWeights`, replaces one
-   CPU tensor at a time in place, and releases the corresponding committed bytes
-   after each successful copy. A partially moved object never escapes; any
-   failure closes the complete aggregate after its tensors are released.
+3. `PreparedSubgraphWeights.move_to(device)` is the synchronous
+   pipeline-facing transfer method. CUDA prefetch may use
+   `move_to_async(device)` followed by `wait_for_transfer()` before install.
+   Both paths replace one CPU tensor at a time and release source ownership
+   after the copy is safely queued or completed. A partially moved object never
+   escapes; any failure closes the complete aggregate after its tensors are
+   released.
 4. `SubgraphWeightSession.installed()` accepts only a completely prepared,
    single-device aggregate. Installation and restoration to meta remain on the
    main thread.
@@ -235,8 +462,8 @@ The class contracts fix the following ownership decisions:
    CPU batch before deleting the matching source batch. The pipeline does not
    call `delete_batch` directly.
 6. `CheckpointWeightSource` and `WeightMaterializer` expose CPU-only load and
-   materialization methods. The sole weight H2D boundary is
-   `PreparedSubgraphWeights.move_to()`.
+   materialization methods. Weight H2D is owned by
+   `PreparedSubgraphWeights.move_to()` or its bounded asynchronous variant.
 7. Before creating an output snapshot, the pipeline reserves its estimated CPU
    bytes. Ownership moves to the asynchronous writer and is released after the
    direct writer commits or fails. The writer never owns live model parameters
@@ -262,9 +489,10 @@ The target transition is ordered:
 
 1. Finish all execution and snapshot ownership transfers for target N.
 2. Restore target N to meta tensors and release its execution-device storage.
-3. Wait for the prepared CPU state for target N + 1.
-4. Move the prepared tensors to the execution device, releasing each CPU source
-   tensor as ownership transfers.
+3. Wait for the prepared state for target N + 1; when a background H2D was
+   admitted, wait for its completion event.
+4. If the target is still CPU-prepared, move the prepared tensors to the
+   execution device, releasing each CPU source tensor as ownership transfers.
 5. Atomically install the complete prepared target into the meta model.
 6. Start CPU materialization of target N + 2.
 7. Execute target N + 1.
@@ -273,8 +501,74 @@ The first target is prepared synchronously because there is no preceding
 computation to overlap. Every later target uses the same CPU prepare and device
 transfer path; model-specific materializers do not bypass this lifecycle.
 
-This is target-level prefetch, not pipeline parallelism. There is no second
+When the execution device is CUDA, the prepared next target can also enqueue its
+CPU-to-device copies on a private CUDA stream. The transfer is admitted as a
+second, bounded device working set and is waited on immediately before atomic
+installation. If the device or pinned host budget cannot reserve that working
+set, the pipeline keeps the target CPU-prepared and uses the synchronous
+transfer path. When capacity allows, the steady-state schedule is:
+
+```text
+target N execution || target N+1 CPU preparation and H2D || target N-1 write
+```
+
+`SubgraphPrefetcher` owns one persistent copy stream per execution device. The
+pipeline thread creates that stream during setup and reuses it for every target
+on the device; the prefetch worker only enqueues work onto it. Creating a stream
+per target, or creating it inside the prefetch worker, is not allowed: stream
+lifetime must not depend on worker scheduling, and the dedicated copy lane must
+stay stable for the complete pipeline. Each transfer still records its own
+completion event. Immediately before installation the execution stream calls
+`wait_event()` on that completion event, then the pipeline waits for the event
+before releasing the pinned staging buffer.
+
+The routed EP window scheduler follows the same rule for buffered CUDA owners.
+It creates one persistent copy stream per owner before starting the window
+workers and reuses it for every resident window on that owner. The window
+worker only enqueues transfers and keeps each prepared object's completion event
+until activation. Copy streams are drained after all owner windows finish,
+including cleanup after a failed window.
+
+On CUDA-compatible XPU devices, asynchronous host-to-device (H2D) transfers
+use the same retry policy as activation D2H copies. This covers ordinary
+weight prefetch, buffered owner-local expert weights, and packed activation
+transfers with a copy stream. A rejected DMA submission can leave an error on
+the worker thread even when PyTorch returns a tensor and the event completes.
+For contiguous pinned weights, the worker checks the active Kunlun runtime's
+submission result directly so the error is handled at the originating tensor.
+
+Each transfer starts with a full-size request. If the request exceeds 256 MiB
+and returns CUDA status 1 or 999, the worker retries it in chunks of at most
+256 MiB on the same stream. The chunks reuse the original source and destination
+storage, including any offset into the pinned buffer. The transfer retains its
+staging reservation through the completion event. Pending errors, other statuses,
+failed chunks, and event failures propagate to the caller. Synchronous transfers
+and other backends keep their existing behavior.
+
+The device-transfer stage is capacity-gated. It may temporarily hold the
+current and next target on the execution device, so devices that cannot fit both
+working sets retain the one-target memory-minimal behavior. There is still one
 execution device and no alternating model placement.
+
+Set `LLMCOMPRESSOR_STREAMING_ASYNC_H2D=0` to disable background device transfers
+and always wait for the CPU-to-device copy at the target boundary. The switch is
+useful for memory-constrained hosts, for debugging, and for A/B measurements.
+
+### Measured pipeline behavior
+
+Measured on node16 (`llm-quant-base`), one 96 GiB GPU, with Qwen3-VL-32B-Instruct
+RTN W8A16, 8 synthetic multimodal calibration samples, `max_seq_length=512`, 64
+targets, and asynchronous checkpoint saving enabled:
+
+| Configuration | Wall time | `load weights` total | Async transfer enqueue | Transfer wait | GPU peak |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `LLMCOMPRESSOR_STREAMING_ASYNC_H2D=0` | 154.7 s | 17.05 s | 0.00 s | 0.00 s | 2.87 GiB |
+| `LLMCOMPRESSOR_STREAMING_ASYNC_H2D=1` | 141.0 s | 0.19 s | 8.04 s (overlapped) | 0.00 s | 3.84 GiB |
+
+The asynchronous path transferred 57.22 GiB across 63 targets with no deferred
+transfers, reduced wall time by 8.9%, and produced a byte-identical checkpoint.
+The extra device peak of about 1 GiB is the bounded overlap of the current and
+next target working sets.
 
 ## System sequence
 
@@ -487,15 +781,224 @@ streaming_oneshot(
 )
 ```
 
+For pretrained GPTQ models with expert collections, streaming automatically uses
+the same fine-grained `Linear` target policy as `oneshot(...,
+pipeline="sequential", sequential_targets="Linear")`. Each quantized Linear,
+or an attention module that the shared tracer keeps as a leaf, reaches
+`sequential_epoch_end` before the next target is loaded. Pass
+`sequential_targets=` to override this policy when a model requires a custom
+trace boundary.
+
+`sequential_targets_per_subgraph` controls how many consecutive traced targets
+share one streaming lifecycle. The default is `1`, which is the recommended
+setting for GPTQ on large MoE models. Grouped execution shares admission,
+modifier update, propagation, checkpoint transaction, and output shard
+boundaries. AutoRound remains single target because it independently tunes one
+decoder block at a time.
+
+Expert-parallel runtime admission is evaluated per FX operation and takes the
+peak across operations that execute sequentially. A declared runtime policy can
+report both fixed workspace and bytes that scale with the admitted token count;
+this distinction is required for stateful kernels that execute a bounded token
+window. Undeclared modules retain the conservative sum of their Linear
+input/output workspaces. The policy name is part of the EP run fingerprint, so
+changing a backend or its admission model requires a new work directory.
+GLM runtime policies also receive the reusable admitted FX runtime peak,
+excluding boundary storage and cross-device transfer. KDA uses it to size
+recurrent token windows. DSA uses a static K/V and indexer cache plus query
+windows, avoiding both quadratic full-query indexer scores and repeated
+dynamic-cache concatenation. The mHC stream collapse uses the same model-shaped
+budget instead of materializing a full-sequence FP32 broadcast product.
+
+Expert-parallel recipes containing only `GPTQModifier` or
+`QuantizationModifier` use owner-local modifier updates. Each owner updates its
+own observers and quantization parameters concurrently; RTN with an iMatrix
+weight observer therefore runs its grid searches on the expert's owner device.
+For weight-only or dynamic per-token activation schemes, adjacent experts in
+the same collection are coalesced across traced target groups and executed in
+resident windows sized by the device budget. Expert targets remain independent,
+so larger regions do not require loading every expert on one device.
+Progress checkpoints and static activation schemes retain traced target groups.
+Recipes with additional transforms or training modifiers retain the sequential
+update callback so every modifier runs in recipe order.
+
+Streaming EP reuses one compute thread per device for expert dispatch, resident
+windows and owner-local updates throughout the session. This avoids accumulating
+per-thread device resources on runtimes such as P800. Prefetch runs separately
+so it can overlap computation. Each phase waits for its workers before releasing
+weights, including on failure. The session shuts down the workers on exit.
+
+With `GPTQModifier(batched_quantization="auto")`, routed updates use the smaller
+of the live GPTQ budget and the owner's planned capacity after resident state
+and device staging. GPTQ rechecks available memory before each batch. There is
+no fixed stack-size limit; aggregate free memory does not guarantee that a
+single large allocation will succeed. The EP token budget controls dispatch,
+not the number of matrices in a GPTQ batch. Explicit integer GPTQ batch sizes
+and `None` keep their original semantics, as does non-streaming GPTQ.
+
+`propagate_error` controls the outputs passed to the next target for a
+pretrained recipe containing one `QuantizationModifier` or `GPTQModifier`,
+using the same option name as sequential `oneshot`:
+
+| Value | Output used by the next target |
+| --- | --- |
+| `False` | The calibration pass output, captured before modifier update |
+| `True` | A second forward after modifier update (GPTQ only; RTN is downgraded to `False` with a warning) |
+| `None` (default) | Follow modifier contracts: RTN reuses outputs; GPTQ uses a second forward |
+
+The policy applies to both ordinary groups and routed EP resident windows.
+With `False`, routed windows capture outputs while calibration hooks remain
+active and skip the extra propagation forward. With `True`, propagation hooks
+are disabled before the second forward. The final target has no successor
+boundary and does not need a propagation pass in either mode.
+Propagation retains the existing streaming execution precision; this switch
+does not add fake-quant QDQ to the second pass.
+
+RTN cannot propagate quantization error under the streaming ordering: its
+modifier update only computes qparams and leaves floating weights unchanged,
+then compression happens after the boundary propagation pass. An explicit
+`propagate_error=True` for a single `QuantizationModifier` is therefore
+downgraded to `False` at resolution time and emits a warning. GPTQ changes
+weights in place during its update, so its `True` path is meaningful.
+
+Unlike sequential `oneshot`, whose default is `True`, streaming defaults to
+`None` to retain its contract-based policy. Mixed transform/training recipes
+keep their adapter-specific behavior and require `None`; explicit overrides
+and the advanced fixed-boundary mode are not supported for those recipes.
+
+For the DeepSeek V4.1 and Kimi K3 examples, use `--no-propagate-error` to request
+calibration output reuse or `--propagate-error` to request the second forward. With RTN the
+explicit `True` request is downgraded with a warning; with GPTQ it remains
+`True`. The resolved policy is logged and recorded in the manifest and run
+fingerprint. Resume and `finalize_only` must use the same resolved policy;
+changing it requires a new work directory. Runs recorded before propagation
+policy was included in the fingerprint cannot be resumed with the new
+execution identity.
+
+When comparing expert parallelism with single-device execution, align the
+computed model boundaries and count all calibration, propagation, boundary
+handling, and checkpoint work. Decoder targets and expert groups can differ in
+number and cross layer boundaries, and their initial prefixes can produce
+different activation sizes. Measure sequential isolated runs with identical
+frozen inputs, recipe, and saving mode; report elapsed time and GPU-hours through
+final publication. Concurrent-run progress or estimated finish times cannot
+establish final throughput, and combine time need not represent device
+communication when the path uses CPU passthrough.
+
+Streaming support and owner-local updates are separate capabilities:
+
+| Modifier | Streaming support | Owner-local updates |
+| --- | --- | --- |
+| GPTQ, RTN (`QuantizationModifier`) | Supported | Supported for a single-modifier recipe |
+| AWQ, SmoothQuant | Supported through the sequential callback | Not implemented |
+| AutoSmooth, QAD, AutoRound | Supported with their adapter-specific recipe and target restrictions | Not implemented |
+| SpinQuant, QuIP | Rejected by the streaming validator | Not implemented |
+
+Sharing the quantization-window lifecycle does not enable owner-local updates
+for additional modifiers. Such adapters still need validated ownership of
+their mappings and mutable state, preservation of recipe update order, and
+numerical comparisons between sequential and concurrent execution.
+
+Initial boundary collection executes the traced prefix and stores each batch's
+CPU snapshot sequentially on the main thread. It finishes before modifier
+initialization. The experimental asynchronous input/output workers are removed
+after the P800 run regressed from 246.71 seconds to 272.78 seconds.
+`LLMCOMPRESSOR_STREAMING_ASYNC_INITIAL_BOUNDARY` no longer controls execution.
+Owner-local GPTQ/RTN updates, weight prefetch, and asynchronous checkpoint saving
+retain their existing behavior.
+
 `pipeline_devices` is removed rather than deprecated. It described a bounded
 two-GPU weight-prefetch implementation, not pipeline parallel execution, and it
 would conflict with a future expert-placement API. Callers provide exactly one
 `device` for target execution.
 
-`async_save=True` remains independent of weight prefetch. It transfers completed
-output tensors to independent CPU ownership synchronously, then performs
-safetensors encoding and durable publication on one bounded background worker.
-At most one output snapshot may be pending.
+Normal pretrained expert-parallel runs enable `async_save` by default. Each
+owner prepares an independently owned CPU snapshot before releasing its
+resident weights. A bounded background worker encodes and writes those shards
+while the owners and the pipeline continue into later windows, combine, and
+subsequent targets. The queue admits up to one snapshot per EP device in total,
+including the active write. The single-device path admits one snapshot with
+`async_save=True`. All writes are drained before the final index is published.
+Use `async_save=False` for synchronous output. Progress checkpoint transactions
+require synchronous saves.
+
+Normal expert-parallel runs also prepare one upcoming target group on a
+background CPU worker. Preparation can overlap ordinary group execution or
+routed-region combine. The worker decodes the next routed layer into one CPU
+aggregate. Once routing determines the resident windows, the owners use their
+partitions of that aggregate. Device transfers follow the owner windows and
+their admission budgets. If host capacity cannot cover current-group headroom
+and the next aggregate, the pipeline prepares weights at the next group boundary.
+
+Persistent runtime modules outside the traced partitions do not disable CPU
+weight prefetch or independent routed regions. Region eligibility follows the
+operations in that region. After the owner windows finish, the combine graph
+loads its own checkpoint dependencies. A combine containing only placeholders,
+attribute reads, and outputs stays on CPU, including direct parameters forwarded
+to a later partition, such as a recurrent attention bias. Other combine graphs
+load their dependencies on the primary device under a separate device
+reservation. The parameters remain loaded until the combined outputs have
+reached the CPU boundary store.
+
+When independent experts share immutable inputs borrowed from the in-memory
+boundary store, each owner can cache their packed device copies. Cache keys
+include tensor storage, offsets, shapes, strides, and argument structure. Each
+expert receives fresh device clones that preserve repeated tensor references,
+so an expert's input mutations cannot affect another expert or the cache.
+The cache has a separate device reservation of up to 2 GiB, capped at one
+eighth of the owner's remaining budget. Inputs that exceed that capacity use
+the ordinary packing and transfer path. Disk-backed routing inputs do not use
+this cache.
+
+Routed owners batch expert outputs before copying them to pinned CPU storage.
+Each owner retains at most 32 dispatch outputs and grows its device reservation
+according to their actual backing-storage sizes and remaining device budget.
+Packed copies synchronize once per batch before splitting results back into
+their original samples; oversized native-dtype copies block individually on the
+selected stream. A full batch flushes before the next output is retained.
+An output that cannot fit by itself uses a direct synchronous copy. Host staging
+requires its own admission,
+and a failed phase discards unpublished outputs. Dispatch logs report
+`output_flushes` and `output_flush_s` alongside the existing per-expert timings;
+the final flush is included in the window's phase time.
+
+For a CPU passthrough combine, completed output storage is transferred to the
+in-memory boundary store with `take_ownership=True`. The producer must stop
+mutating that storage, including any views, after commit succeeds. The store
+detaches the tensors and preserves their aliases without another full snapshot
+copy; execution reads continue to return isolated tensors. Ordinary commits
+retain their copy semantics, and disk-backed stores still serialize outputs.
+
+The ordinary EP FX executor resolves graph argument containers in one pass.
+Literal dictionaries and lists are recreated for each call so wrapped functions
+can mutate their options. Runtime values referenced by FX nodes retain their
+identity, including dictionaries produced by mask construction. Node resolution
+does not recursively copy containers already produced by preceding operations.
+
+Layerwise quantization reuses a weak module-name index and matches the current
+resident working set, retaining fully qualified names, scheme priority, and
+ignore rules. KV-cache recipes keep the full-model initialization path. Observer
+fusion skips model-wide fused-layer resolution when the active working set has
+no TENSOR_GROUP weight observers; schemes requiring shared global scales still
+use the existing fusion validation.
+
+Asynchronous weight prefetch allocates one pinned CPU buffer per tensor dtype
+for the next working set, rather than calling `pin_memory()` for every tensor.
+Device weights keep independent storage so compression can release or replace
+them per module. Pinned bytes remain covered by the existing transfer
+reservation, and all staging is released after the transfer event. This does
+not add a persistent pinned buffer pool or an extra GPU copy of the working set.
+CPU preparation and pinned staging can coexist, using up to two copies of the
+decoded working set under the existing host reservations. Faster prefetch can
+make the next group's device weights resident earlier, so the overall GPU peak
+may increase even though device weights remain independently allocated and the
+number of prefetched groups and device admission policy are unchanged.
+
+DeepSeek V4/V4.1 packed FP4 weights use a vectorized CPU byte lookup followed by
+in-place block-scale multiplication. This avoids full-weight scale expansion
+and retains nibble order and model-specific UE8M0 endpoint behavior. Existing
+materialization workspace admission still applies. These preparation changes
+do not alter the serial initial boundary or the checkpoint saving policy.
 
 The advanced boundary-mode API remains available for adapters that provide an
 explicit meta-model factory, target order, calibration boundaries, and exact
@@ -506,6 +1009,112 @@ the same target plan and rebuilds the same run identity, but does not initialize
 modifiers or execute any target. It validates every completed shard under
 `work_dir/publish` against that run identity, writes any still-missing static
 model tensors, and then publishes the checkpoint.
+
+For single-process expert parallelism, recovery repeats the same group
+coalescing and output projection planning. The direct writer drains target
+writes and records the actual owner/window shard names and state digests in
+`publish/.streaming-state/ep-targets` before writing static tensors. Keep this
+file with the shards. Missing, extra or changed target records prevent recovery.
+If an older EP run lacks this file, rerun quantization. This mechanism does not
+enable independent windows in checkpoint-progress mode.
+
+### Shared calibration data helpers
+
+Streaming examples use the public helpers in `llmcompressor.datasets` to load
+calibration sources and build image/text conversations:
+
+```python
+from llmcompressor.datasets import (
+    build_calibration_messages,
+    load_calibration_datasets,
+)
+
+dataset, text_examples = load_calibration_datasets(
+    sources=["lmms-lab/flickr30k"],
+    split="test",
+    text_sources=["HuggingFaceH4/ultrachat_200k", "/data/custom.jsonl"],
+    text_split="train_sft",
+    samples=32,
+    text_samples=16,
+    seed=42,
+)
+
+messages = build_calibration_messages(
+    dataset[0],
+    text_examples[0] if text_examples else None,
+    image_format="image",
+)
+```
+
+`load_calibration_source(source, split, samples)` preserves the original source
+schema. Local JSON/JSONL files use the JSON builder's `train` split; Hub datasets
+and local dataset directories use the requested split.
+
+`load_calibration_dataset(sources, split, samples, seed=42)` divides the total
+sample budget across sources, assigning any remainder to the first sources.
+Each source is sliced before shuffling, matching the examples' existing sampling
+order. Text sources with `messages` or `text` are normalized to one chat schema,
+so differing metadata and JSON/Arrow message representations can be combined.
+Image and pretokenized sources keep their original features; concatenated sources
+must have compatible columns and feature types. A `preprocess=` callback can
+override normalization with a model-specific encoder, as DeepSeek V4 does.
+Pretokenized sources bypass this callback.
+
+`load_calibration_datasets(...)` applies this loader independently to primary
+and supplementary text sources, allowing different splits and sample budgets.
+Supplementary text is returned separately for cyclic pairing with image rows;
+it does not add primary calibration batches. Setting `text_samples=0` skips
+loading supplementary text.
+
+`build_calibration_messages(...)` handles image/caption and text-only records.
+The `image_format` argument selects the processor's expected content block:
+
+| Format | Image block | Example consumer |
+| --- | --- | --- |
+| `"image"` | `{"type": "image", "image": original_image}` | Kimi K3 |
+| `"url"` | `{"type": "image", "url": png_data_url}` | GLM-5.3 |
+| `"image_url"` | `{"type": "image_url", "image_url": {"url": png_data_url}}` | DeepSeek V4.1 |
+| `"image_url_flat"` | `{"type": "image", "image_url": png_data_url}` | Kimi K2.5/K2.6 |
+
+`format_calibration_text`, `normalize_text_content`, and `image_to_data_url`
+are also public for custom adapters. PNG conversion accepts PIL images and
+datasets image records containing bytes or paths. Model-specific tokenization,
+image resizing, patch extraction, sequence truncation, and collation remain in
+the respective processor or example.
+
+The GLM-5.3, Kimi K2.5/K2.6 WNa8, and Qwen3.5 MoE iMatrix RTN examples in
+`examples/multimodal_vision` use the same helpers for image/text calibration.
+The streaming GLM-5.3-Flash example in
+`examples/streaming_oneshot/glm5_next_wNa8.py` supports the same mixed W4A8
+recipe with optional GPTQ (`--use-gptq-quantization`) and single-process expert
+parallelism (`--expert-parallel-devices`). Its EP token budget can be left at
+`auto` so capacities are derived from the available device memory. The example
+also estimates the native GLM KDA chunk workspace from sequence length, head
+count, and head size. When the full native workspace cannot fit,
+`--kda-backend auto` selects an available `fusion` provider or the
+state-preserving `torch` window backend before the GLM module is imported. The
+native window is derived again at execution time from live device headroom and
+the actual query/value shape, with aligned OOM backoff. This prevents the
+Transformers reference path from materializing a multi-hundred-GiB decay mask
+without imposing one token threshold on every model. Use
+`--kda-window-tokens` only when a reproducible manual ceiling is required.
+Full DSA layers are bounded independently: each attention leaf keeps its K/V and
+indexer state in a preallocated static cache, then derives a query window from
+the model's head, pool, top-k, hidden, and sequence dimensions plus the live EP
+admission budget. OOM retries rebuild the cache before reducing the query window,
+so a failed partial pass cannot reuse advanced cache state.
+
+When the checkpoint contains a GLM-5.3 MTP layer under
+`model.language_model.layers.<num_hidden_layers>`, streaming loads its weights
+on demand and calibrates the selected attention and expert projections. The MTP
+forward pairs each backbone hidden state with the next token's fused input
+embedding, including image or video features, at the original backbone
+position. Offline calibration uses the pairs available in the sample. The
+generation-time draft cache and sampled continuation are outside this workflow.
+
+`load_calibration_datasets(..., text_preprocess=...)` allows a model-specific
+policy for supplementary text. Qwen uses it to trim whitespace and map
+unsupported or missing chat roles to `user` before cyclic pairing.
 
 ## Tracing and boundaries
 
@@ -601,11 +1210,12 @@ read.
 
 The prefetch worker has depth one. It receives an immutable `SubgraphLoadPlan`
 and calls `SubgraphWeightSession.prepare(plan, dtype, reservation)`. Preparation
-is CPU-only by contract; neither the prefetcher nor the session accepts a
-preparation device. The worker never installs parameters, invokes Modifier
+is CPU-only by contract. After preparation, CUDA mode may enqueue a bounded
+pinned H2D transfer, but the worker never installs parameters, invokes Modifier
 callbacks, or runs model code.
 
-`SubgraphPrefetcher` is a CPU-only prepared-target prefetcher. Its public
+`SubgraphPrefetcher` is a prepared-target prefetcher with a CPU materialization
+stage and an optional CUDA transfer stage. Its public
 operations are:
 
 ```text
@@ -614,9 +1224,10 @@ take()                                  -> transfer prepared-state ownership
 close()                                 -> drain or release the pending result
 ```
 
-`submit` must not accept a device. `CheckpointWeightSource.load_tensors_cpu()`
-and `WeightMaterializer.materialize_cpu()` make the CPU preparation boundary
-explicit all the way down the call stack.
+`CheckpointWeightSource.load_tensors_cpu()` and
+`WeightMaterializer.materialize_cpu()` make the CPU preparation boundary
+explicit all the way down the call stack. CUDA transfer uses a separately
+reserved pinned staging buffer and never installs parameters from the worker.
 
 ## CPU-to-device ownership transfer
 
@@ -627,6 +1238,14 @@ its target tensors without mutating the model:
 
 ```text
 prepared_subgraph_cpu.move_to(execution_device)
+```
+
+The pipelined CUDA path may instead use:
+
+```text
+prepared_subgraph_cpu.move_to_async(execution_device)
+    -> wait_for_transfer()
+    -> installed(prepared_subgraph)
 ```
 
 The move mutates the aggregate in place. It must process one tensor at a time,
@@ -651,8 +1270,9 @@ drop their tensor references immediately. Otherwise replacing a BF16 parameter
 during compression leaves the original storage alive until target unload, causing
 the complete BF16 and compressed target to overlap on the execution device.
 
-Pinned staging and asynchronous H2D may be added later, but a bounded pinned
-buffer is required. Pinning an entire large MoE target is not acceptable.
+Pinned staging is bounded by the next target's materialized bytes and is
+released after the CUDA transfer event completes. Pinning an entire model or
+more than one pending target is not allowed.
 
 ## Materializer contract
 
@@ -702,32 +1322,99 @@ materialized and remain resident for the full target lifecycle. This is the
 default policy and matches the residency behavior of sequential `oneshot()`.
 
 For Kimi K3, the materializer reads each expert's `weight_packed` and
-`weight_scale`, decodes it to BF16 in the CPU prefetch worker, and transfers the
-complete decoder target to the execution device before calibration. It must not
-install per-expert forward wrappers or load experts from the checkpoint during a
-forward pass.
+`weight_scale` and decodes them to BF16 during CPU weight preparation. With the
+default single-device RTN recipe, the complete decoder target is transferred to
+the execution device before calibration. Single-device GPTQ traces smaller
+targets so Hessians can be released between updates. With EP, routed expert
+weights and calibration state stay on their assigned owner while shared model
+state runs on the first device.
 
 At sequence length 2048 with top-16 routing, nearly every one of Kimi K3's 896
 experts can be active. Treating `moe_calibrate_all_experts=False` as a memory or
 I/O optimization is therefore unsafe; it only changes the routing semantics for
 experts with no selected tokens.
 
-### Future expert parallelism
+With sparse routing, a traced expert may run with zero rows. For pretrained
+`streaming_oneshot` with `GPTQModifier`, both serial and owner-local updates
+use round-to-nearest (RTN) for targeted weights that received no input rows
+during calibration. A single nonempty batch keeps the expert on the usual GPTQ
+path. The number of forward calls alone cannot establish routing coverage.
 
-Expert parallelism is a future execution-placement feature, not a prefetch
-feature. It will distribute one resident MoE target across a device group and
-add token scatter, expert execution, output gather, and observer reduction.
+When checking older sparse GPTQ exports, inspect the expert weights alongside
+their scales. A projection can have finite positive scales and still be entirely
+zero. Compare suspicious projections with the source checkpoint. To regenerate
+an affected export, start from the source with fresh work and output directories
+so completed groups from the old run cannot be reused.
 
-No expert-parallel CLI is exposed until that execution path exists. The current
-implementation preserves a clean boundary between prepared CPU state and target
-placement so a future placement object can replace the single-device move. It
-must not retain `pipeline_devices` as a placeholder for expert parallelism.
+### Kimi K3 WNA8 with Expert Parallelism
+
+```bash
+python examples/streaming_oneshot/kimi_k3_wNa8.py \
+  --model-id /path/to/K3 \
+  --dataset-id lmms-lab/flickr30k \
+  --output-dir /path/to/K3-WNA8-GPTQ \
+  --expert-parallel-devices cuda:0 cuda:1 \
+  --use-gptq-quantization
+```
+
+The example enables single-process EP with two or more distinct CUDA devices.
+The listed first device is the execution device. If you also pass `--device`, it
+must resolve to that device. `--expert-parallel-token-budget` accepts `auto`
+(the default) or a positive per-owner routed token ceiling.
+
+`--use-gptq-quantization` also works on one device. Without it, the example uses
+iMatrix RTN. Both recipes use `imatrix_mse` and export packed W4A8 routed-expert
+weights under the checkpoint's `w1/w2/w3` keys and W8A8 weights for the other
+selected text projections. GPTQ propagates
+updated-weight outputs by default. Pass `--no-propagate-error` to reuse calibration
+outputs. RTN always reuses calibration outputs.
+
+The example requires a complete local Kimi K3 checkpoint and uses a multimodal
+calibration batch size of 1. The default `--text-attention auto` selects
+FlashAttention 2 for text MLA on CUDA-compatible devices, including P800, before
+streaming traces the model. A working `flash-attn` installation is required; the
+example does not silently fall back to quadratic eager attention. Non-CUDA
+execution defaults to eager. Use `--text-attention eager` only for short inputs
+or compatibility testing. The vision tower's attention configuration and the
+text KDA layers are unchanged.
+
+When retrying publication with `--finalize-only`, reuse the same work directory,
+recipe, EP device order, token budget, propagation policy, and text attention
+backend. Start with a new work directory when switching backends; shards from
+an earlier run are not interchangeable.
+
+The tiny BF16 regression exercises single-device streaming and simulates two EP
+owners on CPU for RTN and GPTQ. With FlashAttention 2 installed, the accelerator
+regression also checks text MLA tracing, execution, and GPTQ export on one CUDA
+device and on two EP devices. Full-checkpoint execution, KDA kernels, and loading
+the quantized checkpoint in the target inference engine require separate
+validation.
 
 ## Modifier lifecycle
 
 Streaming PTQ reuses normal Modifier hooks and `sequential_epoch_end`; it does
-not maintain separate implementations of iMatrix, RTN, GPTQ, SmoothQuant, AWQ,
-SparseGPT, or Wanda.
+not maintain separate implementations of iMatrix, RTN, GPTQ, SmoothQuant, or AWQ.
+Legacy SparseGPT and Wanda pruning were removed with the upstream sparsity APIs.
+
+The session resolves quantization schemes once on the meta model so transforms
+can inspect them. Weight and activation observers and quantization calibration
+hooks are deferred until the current working set is installed. Streaming calls
+the shared `QuantizationMixin.start_layerwise_calibration()` used by upstream
+layerwise decompression, including scoped fused observers and scale dtype setup.
+Weight observers always use the module scheme's `weights` arguments, while
+activation observers use `input_activations` or `output_activations`. Each
+observer owns a deep copy of those arguments because MSE and iMatrix range
+searches temporarily patch the quantization strategy while evaluating
+candidates. Isolating that mutable search state prevents concurrent EP owner
+updates from exposing a temporary token strategy to another module's weight
+observer.
+GPTQ keeps its own Hessian hooks and update implementation.
+
+After all modifiers finish `sequential_epoch_end`, the shared
+`end_layerwise_calibration()` releases the current group's calibration hooks and
+observers. Failure cleanup runs before restoring the working set to meta.
+Compression continues through compressed-tensors' `compress_module()` with the
+streaming scale dtype preparation and checkpoint writer.
 
 A modifier is compatible only if every module it reads or changes is present in
 the current working set. Cross-target mappings require an explicit working-set
@@ -735,10 +1422,80 @@ declaration. GPTQ must retain its Hessian and perform error propagation while th
 weight is resident; it cannot be reduced to precomputed qparams plus generic
 RTN.
 
-AutoRound remains unsupported because it owns both quantization and checkpoint
-compression and therefore requires a dedicated streaming output adapter.
+The first E5 adapters reuse this lifecycle with explicitly limited recipes:
+
+| Adapter | Accepted recipe and scope | Boundary propagation |
+| --- | --- | --- |
+| QAD | `[QuantizationModifier, QADModifier]`, weight-only quantization, CPU teacher/input/snapshot cache, at least two calibration batches | Recompute using the trained, fake-quantized weights |
+| AutoSmooth | `[AutoSmoothModifier, QuantizationModifier]`, weight-only quantization, mappings whose smooth layer, balance layers and replay parent all belong to one target | Recompute after smoothing and weight calibration |
+| AutoRound | Standalone `AutoRoundModifier`, symmetric INT4/INT8 weight-only Linear layers with both dimensions divisible by 32; `device_ids=None`, `enable_torch_compile=False` | Reuse the full-precision calibration output |
+
+For example, an existing weight-only RTN recipe can add QAD:
+
+```python
+from llmcompressor.modifiers.qad import QADModifier
+from llmcompressor.modifiers.quantization import QuantizationModifier
+from llmcompressor.streaming import streaming_oneshot
+
+streaming_oneshot(
+    model="/path/to/local/checkpoint",
+    dataset=calibration_dataloader,
+    dataset_fingerprint="my-calibration-v1",
+    recipe=[
+        QuantizationModifier(
+            targets="Linear", scheme="W4A16", ignore=["lm_head"]
+        ),
+        QADModifier(num_epochs=1, offload_device="cpu"),
+    ],
+    output_dir="/path/to/output",
+    work_dir="/path/to/work",
+    device="cuda:0",
+    seed=42,
+    checkpoint_progress=True,
+)
+```
+
+QAD's `seed` controls its train/validation split and epoch shuffling. The
+streaming `seed` also controls target-local algorithm RNG. A failed, uncommitted
+target restarts from its original source weights; optimizer steps are not
+persisted. Committed targets restore their output and activation frontier and
+are marked complete without training again.
+
+AutoSmooth resolves mappings on the meta model and checks their mutation scope
+before loading target weights. Parameters shared outside that target are rejected
+by all three adapters. Search replays use unquantized parent forwards, followed by
+the ordinary RTN observer update. Arbitrary combinations with GPTQ, AWQ, or other
+adapters are not admitted by these initial recipe contracts.
+
+AutoRound runs independent block optimization: its private `q_input` is cleared
+at each target, including after recovery. This explicitly differs from its
+ordinary pipeline's cross-block `q_input` propagation. The adapter supplies the
+pipeline's device and dtype, disables implicit AMP, fingerprints the installed
+`auto-round` version, and requires each requested layer to return nonzero,
+finite weight scales. AutoRound supplies updated weights/qparams; compression,
+sharding, publication and recovery remain owned by the streaming pipeline.
+External layer skipping is rejected rather than silently publishing an
+unquantized result. Temporary parameter dtype/device changes and process-wide
+determinism settings made by AutoRound are restored before returning to the
+pipeline, including on failure.
+
+SpinQuant and QuIP still fail preflight with an explicit transform-adapter
+requirement. Their next stage needs per-target offline fusion, separate ownership
+of embeddings/head/norms and tied weights, reproducible transform identity, and
+online transform metadata that survives checkpoint reload. See the
+[E5 implementation and validation notes](../developer/streaming-e5-validation.md).
+The first adapters supply working-set estimates for admission; these are not
+strict bounds for arbitrary model activations, attention workspaces, extra
+forward kwargs, or external optimizer implementations.
 
 ## Output and recovery
+
+For separate collect, quantize and finalize calls, keep one staging directory
+per calibration and quantization scheme. Quantization and standalone publication
+check the source and calibration manifest, per-target metadata, statistics file
+digests and quantization options. This adds a sequential read of the statistics
+files at each check. Use fresh staging for a changed run or for legacy staging
+without a calibration identity. Matching transactions remain reusable.
 
 The normal path uses `checkpoint_progress=False`:
 
@@ -749,8 +1506,10 @@ The normal path uses `checkpoint_progress=False`:
 - finalization adds the index, config, recipe, and auxiliary files;
 - `work_dir/publish` is renamed to `output_dir` on the same filesystem;
 - after successful publication, framework-owned `artifacts`, `boundaries`,
-  `publish`, and `staging` entries are removed. The work root is removed only
-  when empty, so unrelated caller files are preserved.
+  `publish`, and `staging` entries are removed. The same successful-publication
+  cleanup applies to checkpoint-progress mode and the low-level boundary API.
+  The work root is removed only when empty, so unrelated caller files are
+  preserved.
 
 `checkpoint_progress=True` persists target transactions and boundary snapshots
 for crash recovery. It has higher disk and I/O cost and must remain opt-in. CPU
@@ -775,13 +1534,34 @@ completed run.
 Any failure before or during publication retains the work directory for
 diagnosis and `finalize_only` recovery. A successful `finalize_only` retry uses
 the same cleanup rule as a successful normal run. Recovery mode with
-`checkpoint_progress=True` keeps its explicit durable progress state.
+`checkpoint_progress=True` retains durable progress until publication succeeds,
+then removes the temporary artifacts and the empty work directory.
 
 `pack_to_int8=True` packs W4A8 `int-quantized` weights before every writer path.
 No unpacked INT4 checkpoint may be written as an intermediate normal-run output.
 
 Do not load `work_dir/publish` while quantization is running. Only an output
 directory containing `FINALIZED` is a published checkpoint.
+
+### Reusing a published output
+
+Both `streaming_oneshot` frontends validate the versioned JSON record in
+`FINALIZED` before returning an existing directory. A retry reads the actual
+calibration batches again, including batches supplied by a callable. Supply a
+fresh iterator or a replayable dataset. Pretrained mode also rebuilds the
+trace and execution plan. Keep batch ordering deterministic. For custom
+boundary functions, change `candidate_config` when the implementation or
+captured state changes without a change to the function name.
+
+A matching request skips quantization after checking the config, index, recipe
+when present, shard sizes and the indexed tensor names in each shard header.
+These checks do not hash all weight bytes. The source uses the usual checkpoint
+fingerprint based on config, index, shard names, sizes and modification times.
+
+An empty legacy marker, a mismatched request or incomplete files cannot be used
+for automatic reuse. Choose a new output directory or pass
+`overwrite_output=True` to replace an existing output intentionally. Use
+separate, non-nested source, output and work directories.
 
 ## Memory model
 
@@ -831,9 +1611,9 @@ Before submitting next-target prefetch, a host-memory reservation checks both
 operating-system available memory and any active cgroup limit. That reservation
 includes the next prepared target and its bounded materialization workspace.
 Live activation batches and an asynchronous writer snapshot hold separate
-reservations in the same shared budget. Each component therefore fails before
-its corresponding allocation begins; insufficient capacity never disables
-prefetch or switches to lazy checkpoint reads.
+reservations in the same shared budget. Each component checks capacity before
+allocating. The next group can fall back to synchronous preparation under
+memory pressure and still materializes its complete admitted working set.
 
 `HostMemoryBudget.effective_available_bytes()` uses the smaller of operating-
 system available memory and cgroup remaining capacity, then subtracts `R_h` and
@@ -867,7 +1647,7 @@ smaller.
 | `streaming/loading/target.py` | Source-name planning, CPU-only target materialization, shape validation, and model installation |
 | `streaming/materialization/` | CPU decoding, physical-order group reads, workspace estimates, and format-specific transforms |
 | `streaming/checkpoint/weight_source.py` | Native CPU safetensors reads without manual header or offset parsing |
-| `streaming/checkpoint/writer.py` | Direct output and one bounded asynchronous CPU snapshot with independent reservation ownership |
+| `streaming/checkpoint/writer.py` | Direct output and bounded asynchronous CPU snapshots with independent reservation ownership |
 
 `async_save` is an output-I/O optimization and does not change target placement.
 The removed multi-device and deferred-expert APIs have no compatibility aliases.

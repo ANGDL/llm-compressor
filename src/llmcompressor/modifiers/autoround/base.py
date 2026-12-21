@@ -1,4 +1,6 @@
+import inspect
 import os
+import warnings
 from contextlib import contextmanager
 from typing import Any
 
@@ -21,14 +23,14 @@ from compressed_tensors.quantization import (
 from compressed_tensors.utils import align_module_device, match_named_modules
 from loguru import logger
 from pydantic import PrivateAttr
+from torch.utils._pytree import tree_map
+
 from llmcompressor._torch_accelerator_compat import (
     accelerator_is_available,
     current_accelerator_type,
     current_device_index,
 )
-from torch.utils._pytree import tree_map
-
-from llmcompressor.core import Event, State
+from llmcompressor.core import Event, State, active_session
 from llmcompressor.modifiers import Modifier
 from llmcompressor.modifiers.autoround.utils import (
     fix_attention_mask,
@@ -41,6 +43,17 @@ from llmcompressor.utils.dev import get_main_device
 from llmcompressor.utils.pytorch import infer_sequential_targets
 
 __all__ = ["AutoRoundModifier", "fix_batch_if_needed"]
+
+
+def _supports_reference_output(quantizer: Any) -> bool:
+    """Return whether an AutoRound implementation accepts reference outputs."""
+
+    try:
+        return "reference_output" in inspect.signature(
+            quantizer.quantize_block
+        ).parameters
+    except (TypeError, ValueError, AttributeError):
+        return False
 
 
 class _LLModelWrapper(torch.nn.Module):
@@ -141,6 +154,7 @@ class AutoRoundModifier(Modifier, QuantizationMixin):
         - apply config to model
     - on_calibration_start
         - add input capture hooks to decoding layers
+        - force propagate_error=False in the dataset arguments held by state
     - on_sequential_epoch_end
         - apply_autoround
         - post_autoround_cleanup
@@ -160,8 +174,9 @@ class AutoRoundModifier(Modifier, QuantizationMixin):
     :param iters: number of tuning iterations per block (decoding layer). Higher values
         typically improve accuracy at the cost of longer tuning time. Defaults to 200.
     :param enable_torch_compile: whether to enable `torch.compile` to accelerate the
-        tuning loop. Disable if your environment or model encounters compilation issues.
-        Defaults to True.
+        tuning loop. Defaults to True. **Disable for multi-GPU DDP with large models**:
+        per-rank compilation time can vary by 10+ minutes on 100B+ models, causing other
+        ranks to time out on NCCL collectives while waiting for the slow rank.
     :param batch_size: calibration/tuning batch size used by AutoRound when optimizing
         rounding/clipping parameters. Larger values can improve stability but require
         more memory. Defaults to 8.
@@ -203,7 +218,7 @@ class AutoRoundModifier(Modifier, QuantizationMixin):
             from compressed_tensors.offload import disable_onloading
 
             with disable_onloading():
-                QuantizationMixin.initialize_quantization(self, state.model)
+                QuantizationMixin.initialize_quantization(self, state)
 
         # prepare module names
         self._add_temporary_names(state.model)
@@ -214,6 +229,7 @@ class AutoRoundModifier(Modifier, QuantizationMixin):
         self._sequential_targets = infer_sequential_targets(
             state.model, sequential_targets=kwargs.get("sequential_targets")
         )
+
         return True
 
     def start_calibration(self, model: torch.nn.Module):
@@ -250,6 +266,26 @@ class AutoRoundModifier(Modifier, QuantizationMixin):
         # register quantization calibration hooks
         # assume quantization has been initialized by this modifier or one before it
         self.start_calibration(state.model)
+
+        # AutoRound optimizes each layer independently using its own forward
+        # passes, so quantization error must not be propagated between layers
+        # during the calibration stage. Permanently disable it in the dataset
+        # arguments held by state (a copy of the user's arguments, which the
+        # pipelines also run with), so that the sequential pipeline skips its
+        # quantized-output pass and its cached unquantized activations can be
+        # reused as the FP16 reference outputs for each block
+        dataset_args = state.dataset_args
+        if dataset_args is not None and dataset_args.propagate_error:
+            warnings.warn(
+                "AutoRoundModifier optimizes each layer independently using its "
+                "own forward passes, so quantization error should not be "
+                "propagated between sequential layers. Overriding "
+                "propagate_error=True with propagate_error=False for this "
+                "calibration run.",
+                UserWarning,
+            )
+            dataset_args.propagate_error = False
+
         for _, module in state.model.named_modules():
             if self._is_decoding_layer(module):
                 handle = self.register_hook(
@@ -261,7 +297,7 @@ class AutoRoundModifier(Modifier, QuantizationMixin):
         self,
         state: State,
         event: Event,
-        modules: list[torch.nn.Module],
+        modules: dict[str, torch.nn.Module],
         **kwargs,
     ):
         self.apply_autoround(state, modules)
@@ -283,14 +319,14 @@ class AutoRoundModifier(Modifier, QuantizationMixin):
         For more details, please refer to the AutoRound repository:
         https://github.com/intel/auto-round/
         """
-        modules = modules or []
+        modules = modules or {}
 
-        decoding_layers = [m for m in modules if self._is_decoding_layer(m)]
+        decoding_layers = [m for m in modules.values() if self._is_decoding_layer(m)]
         if len(decoding_layers) == 0:
             return
         if len(decoding_layers) != 1:
             raise ValueError(
-                "Only one decoding layer is expected in the modules list, "
+                "Only one decoding layer is expected in the subgraph modules, "
                 f"found {len(decoding_layers)}."
             )
         decoding_layer = decoding_layers[0]
@@ -321,6 +357,9 @@ class AutoRoundModifier(Modifier, QuantizationMixin):
             # cache_device tensors don't accumulate on GPU between blocks.
             "low_gpu_mem_usage": True,
         }
+        kwargs_adapter = getattr(state, "autoround_kwargs_adapter", None)
+        if callable(kwargs_adapter):
+            kwargs = kwargs_adapter(self, decoding_layer, kwargs)
 
         llmc_registered_qparams = self._preprocess_qparams(decoding_layer)
         with (
@@ -388,12 +427,58 @@ class AutoRoundModifier(Modifier, QuantizationMixin):
             # per-batch CPU->GPU transfer automatically.
             ar_inputs = [((args, kwargs),) for args, kwargs in cur_inputs]
 
+            # Read FP16 reference outputs from IntermediatesCache if the sequential
+            # pipeline exposed them via state and no error-propagation pass ran.
+            # This modifier forces propagate_error=False at calibration start,
+            # but when log_sequential_error=True the activations cache does NOT
+            # hold the current subgraph's outputs at sequential_epoch_end time
+            # (pass 1 defers the update to pass 2), so AutoRound must fall back
+            # to collect_reference in that case as well.
+            _state = active_session().state
+            _seq_activations = getattr(_state, "sequential_activations", None)
+            _dataset_args = getattr(_state, "dataset_args", None)
+            _propagate_error = _dataset_args is None or (
+                _dataset_args.propagate_error or _dataset_args.log_sequential_error
+            )
+            _fp_ref = None
+            if _seq_activations is not None and not _propagate_error:
+                _HIDDEN_STATE_KEYS = {"hidden_states", "inputs_embeds"}
+                _refs = []
+                _num_batches = min(
+                    len(cur_inputs), len(_seq_activations.batch_intermediates)
+                )
+                for _b in range(_num_batches):
+                    _batch = _seq_activations.batch_intermediates[_b]
+                    # Name match: prefer standard hidden_states / inputs_embeds keys.
+                    _found = next(
+                        (
+                            _batch[n].value
+                            for n in _batch
+                            if n in _HIDDEN_STATE_KEYS
+                            and isinstance(_batch[n].value, torch.Tensor)
+                        ),
+                        None,
+                    )
+                    if _found is not None:
+                        _refs.append(_found)
+                if len(_refs) == len(cur_inputs) and all(
+                    self._reference_output_matches_input(reference, captured_input)
+                    for reference, captured_input in zip(_refs, cur_inputs)
+                ):
+                    _fp_ref = _refs
+
+            quantize_kwargs = {
+                "block": decoding_layer,
+                "inputs": ar_inputs,
+                "q_input": self._q_input,
+                "device": str(device),
+                "auto_offload": auto_offload,
+            }
+            if _fp_ref is not None and _supports_reference_output(ar):
+                quantize_kwargs["reference_output"] = _fp_ref
+
             q_input, _ = ar.quantize_block(
-                block=decoding_layer,
-                inputs=ar_inputs,
-                q_input=self._q_input,
-                device=str(device),
-                auto_offload=auto_offload,
+                **quantize_kwargs,
             )
             self._q_input = q_input
 
@@ -607,7 +692,7 @@ class AutoRoundModifier(Modifier, QuantizationMixin):
                         module.register_parameter(qparam_name, param_value)
 
     def _get_default_quant_scheme(self) -> QuantizationScheme:
-        resolved_config = self.resolved_config
+        resolved_config = self.resolve_quantization_config()
         for scheme in resolved_config.config_groups.values():
             if not isinstance(scheme, QuantizationScheme):
                 raise TypeError(f"Expected QuantizationScheme, got {type(scheme)}")
@@ -633,10 +718,12 @@ class AutoRoundModifier(Modifier, QuantizationMixin):
                 group_size = -1
             elif weight_args.strategy == QuantizationStrategy.TENSOR:
                 group_size = 0
+            elif weight_args.strategy == QuantizationStrategy.BLOCK:
+                group_size = tuple(weight_args.block_structure)
             else:
                 raise ValueError(
-                    "AutoRoundModifier only supports channel-wise and tensor-wise "
-                    "weight quantization"
+                    "AutoRoundModifier only supports channel-wise, tensor-wise, "
+                    "and block-wise weight quantization"
                 )
 
         if data_type == "float":
@@ -726,7 +813,15 @@ class AutoRoundModifier(Modifier, QuantizationMixin):
                 continue
 
             quant_scheme = getattr(module, "quantization_scheme", None)
+            # KV-cache-only schemes quantize module outputs and intentionally have
+            # no weight arguments. They are handled by QuantizationModifier, not
+            # AutoRound's weight-quantization layer configuration.
             if quant_scheme is None:
+                continue
+            if (
+                isinstance(quant_scheme, QuantizationScheme)
+                and quant_scheme.weights is None
+            ):
                 continue
 
             if not isinstance(quant_scheme, QuantizationScheme):
@@ -746,6 +841,24 @@ class AutoRoundModifier(Modifier, QuantizationMixin):
         if not args or not isinstance(args[0], torch.Tensor) or args[0].ndim < 2:
             return None
         return args[0].shape[1]
+
+    @staticmethod
+    def _reference_output_matches_input(
+        reference: Any, captured_input: tuple[tuple, dict]
+    ) -> bool:
+        if not isinstance(reference, torch.Tensor) or reference.ndim < 2:
+            return False
+        args, kwargs = captured_input
+        hidden_states = (
+            args[0]
+            if args and isinstance(args[0], torch.Tensor)
+            else kwargs.get("hidden_states")
+        )
+        return (
+            isinstance(hidden_states, torch.Tensor)
+            and hidden_states.ndim == reference.ndim
+            and hidden_states.shape == reference.shape
+        )
 
     @staticmethod
     def _pad_seq_dims(value: Any, seq_len: int, max_seq: int, pad_value: float) -> Any:

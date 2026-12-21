@@ -1,11 +1,9 @@
-from types import SimpleNamespace
-
 import pytest
-import torch
+from loguru import logger
 
-from llmcompressor.modifiers.autosmooth import AutoSmoothModifier
 from llmcompressor.modifiers.autoround import AutoRoundModifier
-from llmcompressor.modifiers.pruning import SparseGPTModifier, WandaPruningModifier
+from llmcompressor.modifiers.autosmooth import AutoSmoothModifier
+from llmcompressor.modifiers.pruning import REAPPruningModifier
 from llmcompressor.modifiers.quantization import GPTQModifier, QuantizationModifier
 from llmcompressor.modifiers.transform import (
     AWQModifier,
@@ -13,10 +11,10 @@ from llmcompressor.modifiers.transform import (
     SmoothQuantModifier,
     SpinQuantModifier,
 )
-from llmcompressor.modifiers.transform.imatrix import IMatrixGatherer
 from llmcompressor.pipelines import (
     CalibrationPipeline,
     DataFreePipeline,
+    IndependentPipeline,
     SequentialPipeline,
 )
 
@@ -36,12 +34,18 @@ from llmcompressor.pipelines import (
         ),
         ([GPTQModifier(scheme="FP8")], SequentialPipeline),
         ([GPTQModifier(scheme="W4A16")], SequentialPipeline),
-        ([SmoothQuantModifier(), GPTQModifier(scheme="W4A16")], SequentialPipeline),
-        ([AWQModifier(), QuantizationModifier(scheme="W4A16")], SequentialPipeline),
-        ([AWQModifier(), QuantizationModifier(scheme="FP8")], SequentialPipeline),
-        ([SparseGPTModifier(sparsity=1.0)], SequentialPipeline),
-        ([IMatrixGatherer()], SequentialPipeline),
-        ([WandaPruningModifier(sparsity=1.0)], SequentialPipeline),
+        ([SmoothQuantModifier(), GPTQModifier(scheme="W4A16")], IndependentPipeline),
+        (
+            [SmoothQuantModifier(), QuantizationModifier(scheme="W4A16")],
+            IndependentPipeline,
+        ),
+        ([AWQModifier(), QuantizationModifier(scheme="W4A16")], IndependentPipeline),
+        ([AWQModifier(), QuantizationModifier(scheme="FP8")], IndependentPipeline),
+        ([AWQModifier(), GPTQModifier(scheme="W4A16")], IndependentPipeline),
+        (
+            [REAPPruningModifier(sparsity=0.5, report_path="reap.json")],
+            SequentialPipeline,
+        ),
         ([QuIPModifier()], DataFreePipeline),
         ([SpinQuantModifier()], DataFreePipeline),
         ([QuIPModifier(), QuantizationModifier(scheme="FP8")], SequentialPipeline),
@@ -55,20 +59,25 @@ def test_infer_pipeline(modifiers, exp_pipeline):
     assert isinstance(pipeline, exp_pipeline)
 
 
-def test_legacy_imatrix_gatherer_is_a_noop():
-    model = torch.nn.Sequential(torch.nn.Linear(4, 4))
-    modifier = IMatrixGatherer(
-        targets=["Linear"],
-        ignore=[],
-        weight_observer="imatrix_mse",
-        attach_by_initialize=False,
-    )
+@pytest.mark.parametrize(
+    "modifiers",
+    [
+        [AWQModifier(), GPTQModifier(scheme="W4A16")],
+        [SmoothQuantModifier(), GPTQModifier(scheme="W4A16")],
+    ],
+)
+def test_deferred_transform_quantization_defaults_to_independent_but_allows_override(
+    modifiers,
+):
+    messages = []
+    handler_id = logger.add(messages.append, level="WARNING", format="{message}")
+    try:
+        pipeline = CalibrationPipeline.from_modifiers(modifiers, user="sequential")
+    finally:
+        logger.remove(handler_id)
 
-    assert modifier.on_initialize(SimpleNamespace(model=model))
-    assert modifier.requires_calibration_data
-    assert modifier.targets == ["Linear"]
-    assert modifier.ignore == []
-    assert modifier.weight_observer == "imatrix_mse"
-    assert modifier.attach_by_initialize is False
-    assert not model[0]._forward_pre_hooks
-    assert not hasattr(model[0], "weight_observer")
+    assert isinstance(pipeline, SequentialPipeline)
+    assert any(
+        "independent calibration pipeline is recommended" in message
+        for message in messages
+    )

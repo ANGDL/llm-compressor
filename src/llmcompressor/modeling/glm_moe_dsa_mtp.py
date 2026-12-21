@@ -16,9 +16,8 @@ This module provides :func:`attach_mtp_layer` which:
    ``GlmMoeDsaDecoderLayer`` / ``GlmMoeDsaRMSNorm`` classes from transformers,
    so all sub-modules (attention projections, MoE experts, norms) are identical
    in structure to the main model layers.
-3. Attaches the MTP layer as ``model.mtp`` so that llmcompressor's GPTQ pass
-    can discover and quantize the decoder ``Linear`` layers inside it while
-    keeping ``eh_proj`` in BF16.
+3. Appends the MTP layer at its checkpoint index under ``model.model.layers``
+   so its calibration targets and saved tensor names share the same prefix.
 4. Monkey-patches ``model.forward`` to run a second forward through the MTP
    layer after the main model forward.  The MTP logits are discarded; only
    the activations matter for Hessian accumulation.
@@ -31,11 +30,11 @@ MTP forward formula (mirrors sglang / DeepSeek-V3 NextN design)::
 
 Usage in a quantization script::
 
-    from llmcompressor.modeling.glm_moe_dsa_mtp import attach_mtp_layer
+    from llmcompressor.modeling.glm_moe_dsa_mtp import GlmMoeDsaOneshot, attach_mtp_layer
 
     model = AutoModelForCausalLM.from_pretrained(model_id, ...)
     attach_mtp_layer(model, model_id)
-    # Pass model to oneshot() as usual – MTP decoder Linear layers will be quantized.
+    GlmMoeDsaOneshot(model=model, recipe=recipe, dataset=dataset)()
 """
 
 from __future__ import annotations
@@ -48,14 +47,19 @@ from typing import Optional
 
 import torch
 import torch.nn as nn
+from compressed_tensors.utils import patch_attr
 from safetensors import safe_open
-
+from torch.fx._symbolic_trace import is_fx_tracing
+from transformers.modeling_outputs import CausalLMOutputWithPast
+from transformers.models.glm_moe_dsa import modeling_glm_moe_dsa
 from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import (
     GlmMoeDsaDecoderLayer,
     GlmMoeDsaRMSNorm,
 )
-from transformers.modeling_outputs import CausalLMOutputWithPast
 
+from llmcompressor.entrypoints.oneshot import Oneshot
+
+_COMPRESSION_MASK_FACTORY = getattr(modeling_glm_moe_dsa, "create_compression_mask", None)
 
 # ---------------------------------------------------------------------------
 # Checkpoint helpers
@@ -103,11 +107,7 @@ def _strip_prefix(
 #   enorm.weight                   -> enorm
 #   hnorm.weight                   -> hnorm
 #   eh_proj.weight                 -> eh_proj
-#   shared_head.norm.weight        -> shared_head_norm
-#   self_attn.*                    -> decoder.self_attn.*
-#   mlp.*                          -> decoder.mlp.*
-#   input_layernorm.*              -> decoder.input_layernorm.*
-#   post_attention_layernorm.*     -> decoder.post_attention_layernorm.*
+#   shared_head.norm.weight        -> shared_head.norm
 
 _MTP_SPEC_PREFIXES = ("enorm.", "hnorm.", "eh_proj.", "shared_head.")
 
@@ -170,7 +170,30 @@ def _fuse_moe_expert_weights(
 # MTP layer module
 # ---------------------------------------------------------------------------
 
-class GlmMoeDsaMTPLayer(nn.Module):
+def _build_mtp_attention_mask(config, hidden_states, position_ids, padding_mask):
+    if _COMPRESSION_MASK_FACTORY is not None:
+        if padding_mask is not None:
+            if not isinstance(padding_mask, torch.Tensor) or padding_mask.ndim != 2:
+                raise ValueError("GLM-5 MTP calibration expects a 2D padding mask")
+            padding_mask = padding_mask[:, :-1].bool() & padding_mask[:, 1:].bool()
+        return _COMPRESSION_MASK_FACTORY(
+            config=config,
+            inputs_embeds=hidden_states,
+            attention_mask=padding_mask,
+            cache=None,
+        )
+
+    key_positions = position_ids[:, None, None, :]
+    query_positions = position_ids[:, None, :, None]
+    batch_size, seq_length = hidden_states.shape[:2]
+    mask = hidden_states.new_zeros((batch_size, 1, seq_length, seq_length))
+    mask = mask.masked_fill(key_positions > query_positions, -1e4)
+    if padding_mask is not None:
+        mask = mask.masked_fill(padding_mask[:, None, None, 1:] == 0, -1e4)
+    return mask
+
+
+class GlmMoeDsaMTPLayer(GlmMoeDsaDecoderLayer):
     """
     One MTP (Multi-Token Prediction) layer for GLM-5.
 
@@ -179,8 +202,7 @@ class GlmMoeDsaMTPLayer(nn.Module):
     enorm           : RMSNorm applied to the main model's ``hidden_states``.
     hnorm           : RMSNorm applied to the token embedding branch.
     eh_proj         : Linear projection kept in BF16 and excluded from quantization.
-    shared_head_norm: Final RMSNorm before the shared ``lm_head``.
-    decoder         : ``GlmMoeDsaDecoderLayer`` – full attention + MoE/MLP block.
+    shared_head.norm: Final RMSNorm before the shared ``lm_head``.
     """
 
     def __init__(
@@ -191,14 +213,6 @@ class GlmMoeDsaMTPLayer(nn.Module):
         dtype: torch.dtype,
         device: torch.device,
     ):
-        super().__init__()
-        hidden_size = config.hidden_size
-
-        self.enorm = GlmMoeDsaRMSNorm(hidden_size, eps=config.rms_norm_eps)
-        self.hnorm = GlmMoeDsaRMSNorm(hidden_size, eps=config.rms_norm_eps)
-        self.eh_proj = nn.Linear(2 * hidden_size, hidden_size, bias=False)
-        self.shared_head_norm = GlmMoeDsaRMSNorm(hidden_size, eps=config.rms_norm_eps)
-
         # GlmMoeDsaDecoderLayer / GlmMoeDsaAttention access config list fields
         # like mlp_layer_types[mtp_layer_idx] and indexer_types[mtp_layer_idx].
         # The main-model config only has entries for layers 0..num_hidden_layers-1,
@@ -241,55 +255,27 @@ class GlmMoeDsaMTPLayer(nn.Module):
         else:
             extended = config
 
-        # Reuse the same decoder layer class as the main stack.
-        self.decoder = GlmMoeDsaDecoderLayer(extended, layer_idx=mtp_layer_idx)
+        super().__init__(extended, layer_idx=mtp_layer_idx)
+        self.mtp_config = extended
+        hidden_size = config.hidden_size
+        self.enorm = GlmMoeDsaRMSNorm(hidden_size, eps=config.rms_norm_eps)
+        self.hnorm = GlmMoeDsaRMSNorm(hidden_size, eps=config.rms_norm_eps)
+        self.eh_proj = nn.Linear(2 * hidden_size, hidden_size, bias=False)
+        self.shared_head = nn.Module()
+        self.shared_head.norm = GlmMoeDsaRMSNorm(hidden_size, eps=config.rms_norm_eps)
 
         self.to(device=device, dtype=dtype)
-
-        self._load_weights(raw_tensors, dtype, device)
-
-    def _load_weights(
-        self,
-        raw: dict[str, torch.Tensor],
-        dtype: torch.dtype,
-        device: torch.device,
-    ) -> None:
-        own_sd: dict[str, torch.Tensor] = {}
-        decoder_sd: dict[str, torch.Tensor] = {}
-
-        for name, tensor in raw.items():
-            t = tensor.to(dtype=dtype, device=device)
-            if any(name.startswith(p) for p in _MTP_SPEC_PREFIXES):
-                # "shared_head.norm.weight" -> "shared_head_norm.weight"
-                mapped = name.replace("shared_head.norm.", "shared_head_norm.")
-                own_sd[mapped] = t
-            else:
-                decoder_sd[name] = t
-
-        # Load enorm / hnorm / eh_proj / shared_head_norm
-        missing, _ = self.load_state_dict(own_sd, strict=False)
-        own_missing = [k for k in missing if not k.startswith("decoder.")]
+        state_dict = _fuse_moe_expert_weights(raw_tensors)
+        missing, _ = self.load_state_dict(state_dict, strict=False)
+        own_missing = [name for name in missing if name.startswith(_MTP_SPEC_PREFIXES)]
         if own_missing:
             raise ValueError(
                 f"[GlmMoeDsaMTPLayer] Missing MTP-specific weights: {own_missing}\n"
-                f"Available keys in checkpoint: {list(own_sd.keys())}"
+                f"Available keys in checkpoint: {list(raw_tensors)}"
             )
-
-        # Fuse per-expert Linear keys into 3-D tensors for GlmMoeDsaNaiveMoe.
-        # The checkpoint stores experts individually (mlp.experts.<i>.gate_proj …)
-        # while GlmMoeDsaNaiveMoe expects fused (mlp.experts.gate_up_proj …).
-        decoder_sd = _fuse_moe_expert_weights(decoder_sd)
-
-        # Load decoder weights
-        dec_missing, _ = self.decoder.load_state_dict(decoder_sd, strict=False)
-        if dec_missing:
-            # rotary inv_freq buffers are typically absent from the checkpoint
-            non_rotary = [k for k in dec_missing if "inv_freq" not in k]
-            if non_rotary:
-                print(
-                    f"[GlmMoeDsaMTPLayer] Decoder missing weights "
-                    f"(non-rotary): {non_rotary}"
-                )
+        non_rotary = [name for name in missing if "inv_freq" not in name]
+        if non_rotary:
+            print(f"[GlmMoeDsaMTPLayer] Decoder missing weights: {non_rotary}")
 
     def forward(
         self,
@@ -304,6 +290,9 @@ class GlmMoeDsaMTPLayer(nn.Module):
         position_embeddings: Optional[tuple] = None,
         **kwargs,
     ) -> torch.Tensor:
+        if not is_fx_tracing() and token_hidden_states.shape[1] == 0:
+            return token_hidden_states
+
         if input_embeds is None:
             if input_ids is None:
                 raise ValueError("Either input_ids or input_embeds must be provided")
@@ -319,8 +308,11 @@ class GlmMoeDsaMTPLayer(nn.Module):
         # flows through ``hnorm`` before the shared projection.
         #   eh_proj weight: [H, 2H]  (in=2H, out=H)
         mtp_hidden = self.eh_proj(mtp_input)
+        attention_mask = _build_mtp_attention_mask(
+            self.mtp_config, mtp_hidden, position_ids, attention_mask
+        )
 
-        mtp_out = self.decoder(
+        mtp_out = super().forward(
             mtp_hidden,
             attention_mask=attention_mask,
             position_ids=position_ids,
@@ -335,7 +327,18 @@ class GlmMoeDsaMTPLayer(nn.Module):
         if isinstance(mtp_out, tuple):
             mtp_out = mtp_out[0]
 
-        return self.shared_head_norm(mtp_out)
+        return self.shared_head.norm(mtp_out)
+
+
+class GlmMoeDsaOneshot(Oneshot):
+    """Calibrate a GLM model whose MTP forward is installed by ``attach_mtp_layer``."""
+
+    def validate_model(self, model):
+        mtp = getattr(model, "mtp", None)
+        if isinstance(mtp, GlmMoeDsaMTPLayer) and model.model.layers[-1] is mtp:
+            with patch_attr(self, "recipe", None):
+                return super().validate_model(model)
+        return super().validate_model(model)
 
 
 # ---------------------------------------------------------------------------
@@ -345,12 +348,13 @@ class GlmMoeDsaMTPLayer(nn.Module):
 def attach_mtp_layer(model, model_path: str) -> None:
     """
     Load the MTP layer (``model.layers.{num_hidden_layers}.*``) from *model_path*
-    and attach it to *model* so that the MTP decoder participates in the GPTQ
+    and attach it to *model* so that the MTP decoder participates in the
     calibration forward pass and gets quantized end-to-end.
 
     The function mutates *model* in-place:
 
-    * Adds ``model.mtp`` (:class:`GlmMoeDsaMTPLayer`).
+    * Appends a :class:`GlmMoeDsaMTPLayer` at the checkpoint layer index.
+      ``model.mtp`` is an alias used by the checkpoint saver to recognize loaded MTP.
     * Replaces ``model.forward`` with a patched version that runs an additional
       MTP forward after every main-model forward.  The MTP logits are discarded;
       only the activations matter for Hessian accumulation.
@@ -365,6 +369,11 @@ def attach_mtp_layer(model, model_path: str) -> None:
     """
     config = model.config
     mtp_layer_idx = config.num_hidden_layers   # layer 78 for GLM-5
+    layers = model.model.layers
+    if hasattr(model, "mtp") or len(layers) != mtp_layer_idx:
+        raise ValueError(
+            f"Expected {mtp_layer_idx} GLM backbone layers before MTP attach"
+        )
 
     try:
         ref_param = next(iter(model.parameters()))
@@ -379,13 +388,19 @@ def attach_mtp_layer(model, model_path: str) -> None:
     raw = _strip_prefix(raw, mtp_prefix)
     print(f"[attach_mtp_layer] Found {len(raw)} MTP tensors.")
 
-    model.mtp = GlmMoeDsaMTPLayer(
+    mtp_layer = GlmMoeDsaMTPLayer(
         config=config,
         mtp_layer_idx=mtp_layer_idx,
         raw_tensors=raw,
         dtype=dtype,
         device=device,
     )
+    layers.append(mtp_layer)
+    object.__setattr__(model, "mtp", mtp_layer)
+    no_split_modules = list(getattr(model, "_no_split_modules", ()) or ())
+    mtp_class_name = type(mtp_layer).__name__
+    if mtp_class_name not in no_split_modules:
+        model._no_split_modules = [*no_split_modules, mtp_class_name]
 
     # ------------------------------------------------------------------
     # Patch model.forward to include MTP in a single backbone pass.
@@ -472,43 +487,19 @@ def attach_mtp_layer(model, model_path: str) -> None:
         # NextN consumes token t+1 together with the target hidden at t. The
         # first token has no preceding target hidden and is excluded.
         mtp_hidden_states = hidden_states[:, :-1, :]
-        mtp_position_ids = position_ids[:, 1:]
+        mtp_position_ids = position_ids[..., 1:]
         mtp_input_ids = input_ids[:, 1:] if input_ids is not None else None
         mtp_input_embeds = inputs_embeds[:, 1:] if inputs_embeds is not None else None
-
-        # Build an explicit additive mask. With shifted absolute position IDs,
-        # GlmMoeDsaAttention's mask=None fallback compares local key indices
-        # against absolute positions and exposes one future token. The generic
-        # SDPA mask helper can also optimize an all-valid causal mask to None.
-        key_positions = mtp_position_ids[:, None, None, :]
-        query_positions = mtp_position_ids[:, None, :, None]
-        mtp_attention_mask = mtp_hidden_states.new_zeros(
-            (
-                mtp_hidden_states.shape[0],
-                1,
-                mtp_hidden_states.shape[1],
-                mtp_hidden_states.shape[1],
-            )
-        )
-        mtp_attention_mask = mtp_attention_mask.masked_fill(
-            key_positions > query_positions, -1e4
-        )
-        if attention_mask is not None:
-            mtp_padding_mask = attention_mask[:, 1:]
-            mtp_attention_mask = mtp_attention_mask.masked_fill(
-                mtp_padding_mask[:, None, None, :] == 0,
-                -1e4,
-            )
 
         mtp_position_embeddings = self.model.rotary_emb(
             mtp_hidden_states, mtp_position_ids
         )
-        self.mtp(
+        self.model.layers[self.config.num_hidden_layers](
             token_hidden_states=mtp_hidden_states,
             input_ids=mtp_input_ids,
             input_embeds=mtp_input_embeds,
             embed_tokens=self.model.embed_tokens,
-            attention_mask=mtp_attention_mask,
+            attention_mask=attention_mask,
             position_ids=mtp_position_ids,
             past_key_values=None,
             cache_position=None,
@@ -528,38 +519,7 @@ def attach_mtp_layer(model, model_path: str) -> None:
     #   - model.forward.__name__ == "forward"  → namespace["forward"] after exec ✓
     model.forward = types.MethodType(forward, model)
 
-    # ------------------------------------------------------------------
-    # Patch model.state_dict() so the MTP layer is saved with the same
-    # key prefix as the original checkpoint:
-    #
-    #   mtp.decoder.self_attn.q_a_proj.weight
-    #       → model.layers.{N}.self_attn.q_a_proj.weight
-    #
-    # Remapping rules (applied to the part after "mtp."):
-    #   1. shared_head_norm. → shared_head.norm.   (reverse the load mapping)
-    #   2. decoder.          → ""                  (strip the decoder. infix)
-    #   3. prepend model.layers.{N}.
-    # ------------------------------------------------------------------
-    ckpt_prefix = f"model.layers.{mtp_layer_idx}."
-    _orig_state_dict = model.state_dict
-
-    def _patched_state_dict(*args, **kwargs):
-        sd = _orig_state_dict(*args, **kwargs)
-        remapped = {}
-        for k, v in sd.items():
-            if k.startswith("mtp."):
-                rel = k[len("mtp."):]                          # strip "mtp."
-                rel = rel.replace("shared_head_norm.", "shared_head.norm.")
-                if rel.startswith("decoder."):
-                    rel = rel[len("decoder."):]                # strip "decoder."
-                remapped[ckpt_prefix + rel] = v
-            else:
-                remapped[k] = v
-        return remapped
-
-    model.state_dict = _patched_state_dict
-
     print(
         "[attach_mtp_layer] Done. MTP sub-modules: "
-        + ", ".join(n for n, _ in model.mtp.named_modules() if n)
+        + ", ".join(n for n, _ in mtp_layer.named_modules() if n)
     )

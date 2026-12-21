@@ -8,15 +8,13 @@ from loguru import logger
 from torch.utils._pytree import tree_leaves
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from llmcompressor import oneshot
 from llmcompressor.modeling.glm_moe_dsa import CalibrationGlmMoeDsaMoE  # noqa: F401
-from llmcompressor.modeling.glm_moe_dsa_mtp import attach_mtp_layer
+from llmcompressor.modeling.glm_moe_dsa_mtp import GlmMoeDsaOneshot, attach_mtp_layer
 from llmcompressor.modifiers.gptq import GPTQModifier
 from llmcompressor.modifiers.quantization import QuantizationModifier
 from llmcompressor.modifiers.autosmooth import AutoSmoothModifier
 from llmcompressor.modifiers.transform.awq.mappings import AWQMapping
 from llmcompressor.modifiers.transform.smoothquant import SmoothQuantModifier
-from llmcompressor.modifiers.transform.imatrix import IMatrixGatherer
 from llmcompressor.pipelines.basic import pipeline as basic_pipeline
 from llmcompressor.pipelines.data_free import pipeline as data_free_pipeline
 from llmcompressor.utils.pytorch.module import get_module_to_name_dict
@@ -358,7 +356,6 @@ else:
 
 ignores = [
     # Keep the MTP projection in BF16 for downstream NextN loaders.
-    "re:^mtp\\.eh_proj$",
     "re:.*eh_proj$",
     "re:.*mlp.gate$",
     "re:.*embed_tokens$",
@@ -392,6 +389,7 @@ _indexer_types: list[str] = (
     else ["full"] * model.config.num_hidden_layers
 )
 _full_layer_idx = [i for i, t in enumerate(_indexer_types) if t == "full"]
+_full_layer_idx.append(model.config.num_hidden_layers)
 _shared_layer_idx = [i for i, t in enumerate(_indexer_types) if t == "shared"]
 
 
@@ -400,13 +398,7 @@ def _alt(idxs: list[int]) -> str:
     return "(?:" + "|".join(str(i) for i in idxs) + ")"
 
 
-# full 前缀：匹配主模型里所有 "full" 层 + 通过 attach_mtp_layer 挂上的 mtp.decoder.*
-# （MTP 解码器自带完整的 indexer 权重，被强制配为 "full"）。
-_full_prefix = (
-    rf"(?:^model\.layers\.{_alt(_full_layer_idx)}\.|^mtp\.decoder\.)"
-    if _full_layer_idx
-    else r"^mtp\.decoder\."
-)
+_full_prefix = rf"^model\.layers\.{_alt(_full_layer_idx)}\."
 # shared 前缀：仅在 GLM-5.2 上非空。
 _shared_prefix = (
     rf"^model\.layers\.{_alt(_shared_layer_idx)}\."
@@ -550,10 +542,6 @@ if args.observer == "imatrix_mse":
     scheme.weights.observer = "imatrix_mse"
     imatrix_fallback_stats = ImatrixFallbackStats()
     imatrix_fallback_stats.install_hooks()
-    imatrix_kwargs = dict(ignore=ignores)
-    if args.pipeline == "sequential":
-        imatrix_kwargs["attach_by_initialize"] = False
-    recipes.append(IMatrixGatherer(**imatrix_kwargs))
     tail_name += "-IMatrix"
 elif args.observer == "mse":
     if scheme.weights is None:
@@ -594,9 +582,9 @@ oneshot_kwargs = dict(
 
 if args.observer == "imatrix_mse":
     with imatrix_fallback_stats:
-        oneshot(**oneshot_kwargs)
+        GlmMoeDsaOneshot(**oneshot_kwargs)()
 else:
-    oneshot(**oneshot_kwargs)
+    GlmMoeDsaOneshot(**oneshot_kwargs)()
 
 # Save to disk compressed.
 SAVE_NAME = model_id.rstrip("/").split("/")[-1] + tail_name

@@ -1,14 +1,20 @@
 import pytest
 import torch
-from compressed_tensors.quantization import QuantizationStrategy, fake_quantize
+from compressed_tensors.quantization import (
+    QuantizationStrategy,
+    fake_quantize,
+    preset_name_to_scheme,
+)
 from compressed_tensors.quantization.quant_args import QuantizationArgs
 from compressed_tensors.quantization.utils import calculate_qparams, calculate_range
+from compressed_tensors.utils import patch_attr
 from compressed_tensors.utils.impl_backend import ImplBackend
 from compressed_tensors.utils.triton import tl, triton
 
 from llmcompressor.observers import MovingAverageMSEObserver, Observer
+from llmcompressor.observers import grid_search as grid_search_module
 from llmcompressor.observers.helpers import flatten_for_calibration
-from llmcompressor.observers.mse import MemorylessMSEObserver, NVFP4ExpandedMSEObserver
+from llmcompressor.observers.mse import MemorylessMSEObserver
 from llmcompressor.utils.triton_utils import quantize_dequantize
 
 
@@ -65,6 +71,55 @@ def test_mse_observer_symmetric_scale_range():
     assert round(zero_point.item(), 4) == 0
 
 
+def test_mse_observers_isolate_temporary_strategy_patch(monkeypatch):
+    weights = QuantizationArgs(
+        num_bits=4,
+        strategy=QuantizationStrategy.CHANNEL,
+        symmetric=True,
+        observer="memoryless_mse",
+        observer_kwargs={
+            "grid": 1.0,
+            "maxshrink": 1.0,
+            "patience": 0,
+        },
+    )
+    first = Observer.load_from_registry(
+        weights.observer,
+        base_name="weight",
+        args=weights,
+    )
+    second = Observer.load_from_registry(
+        weights.observer,
+        base_name="weight",
+        args=weights,
+    )
+    original_fake_quantize = grid_search_module.fake_quantize
+    observed_second = False
+
+    def observe_second_during_fake_quant(*args, **kwargs):
+        nonlocal observed_second
+        if not observed_second:
+            observed_second = True
+            second(torch.randn(4, 4))
+        return original_fake_quantize(*args, **kwargs)
+
+    monkeypatch.setattr(
+        grid_search_module,
+        "fake_quantize",
+        observe_second_during_fake_quant,
+    )
+
+    first(torch.randn(4, 4))
+
+    assert observed_second
+    assert first.args is not second.args
+    assert first.args is not weights
+    assert second.args is not weights
+    assert first.args.strategy == QuantizationStrategy.CHANNEL
+    assert second.args.strategy == QuantizationStrategy.CHANNEL
+    assert weights.strategy == QuantizationStrategy.CHANNEL
+
+
 def test_mse_fp4():
     module = torch.nn.Linear(6, 4)
     module.weight.data = torch.arange(24, dtype=torch.bfloat16).reshape((4, 6)) / 24
@@ -94,74 +149,35 @@ def test_mse_fp4():
 
 
 @pytest.mark.parametrize(
-    "num_bits,quant_type,strategy,group_size,block_structure",
+    "preset,observed_shape",
     [
-        (4, "int", QuantizationStrategy.TENSOR, None, None),
-        (4, "int", QuantizationStrategy.CHANNEL, None, None),
-        (4, "int", QuantizationStrategy.GROUP, 512, None),
-        (4, "int", QuantizationStrategy.TENSOR_GROUP, 512, None),
-        (4, "float", QuantizationStrategy.GROUP, 512, None),
-        (4, "float", QuantizationStrategy.TENSOR_GROUP, 512, None),
-        (8, "float", QuantizationStrategy.BLOCK, None, [2, 512]),
+        pytest.param("W4A16", (16, 128), id="w4a16"),
+        pytest.param("NVFP4A16", (8, 1024), id="nvfp4a16"),
     ],
 )
-@pytest.mark.skipif(not torch.accelerator.is_available(), reason="requires CUDA Triton")
-def test_mse_triton_matches_eager_when_tile_fits_group(
-    num_bits, quant_type, strategy, group_size, block_structure
+@pytest.mark.parametrize("device", ["cuda", "xpu"])
+@pytest.mark.parametrize("norm", [2.0, 2.4, 2.8, 3.0])
+def test_mse_triton_matches_eager_for_realistic_schemes(
+    preset, observed_shape, norm, device
 ):
-    """A full buffer preserves eager choices when each group spans a tile."""
-    if quant_type == "float" and num_bits == 8:
-        major, _ = torch.get_device_module().get_device_capability()
-        if major < 9:
-            pytest.skip("FP8 Triton QDQ requires SM90+")
-    args = QuantizationArgs(
-        num_bits=num_bits,
-        type=quant_type,
-        symmetric=True,
-        strategy=strategy,
-        group_size=group_size,
-        block_structure=block_structure,
-    )
-    token_args = args.model_copy(update={"strategy": QuantizationStrategy.TOKEN})
+    """Real W4A16 and NVFP4A16 group sizes preserve eager grid choices."""
+    device_module = getattr(torch, device, None)
+    if device_module is None or not device_module.is_available():
+        pytest.skip(f"{device} is not available")
+
+    args = preset_name_to_scheme(preset, ["Linear"]).weights
     torch.manual_seed(0)
     observed = flatten_for_calibration(
-        torch.randn(8, 1024, device="cuda"), "weight", args
-    )
-    search_args = (
-        observed,
+        torch.randn(*observed_shape, device=device, dtype=torch.bfloat16),
+        "weight",
         args,
-        token_args,
-        0.5,
-        5,
-        100.0,
-        2.4,
-        1.0,
-        1.0,
     )
-    eager = ImplBackend.call("_grid_search_mse", *search_args)
-    triton = ImplBackend.call("_grid_search_mse_triton", *search_args)
-    assert torch.equal(eager[0], triton[0])
-    assert torch.equal(eager[1], triton[1])
-
-
-@pytest.mark.skipif(not torch.accelerator.is_available(), reason="requires CUDA Triton")
-def test_mse_triton_matches_eager_for_packed_nvfp4_groups():
-    """Packed BF16 NVFP4 groups preserve eager arithmetic and grid choices."""
-    args = QuantizationArgs(
-        num_bits=4,
-        type="float",
-        symmetric=True,
-        strategy=QuantizationStrategy.TENSOR_GROUP,
-        group_size=16,
+    search_args = (observed, args, 0.5, 1000, 100.0, norm)
+    search_kwargs = {"expand": 1.0}
+    eager = ImplBackend.call("_grid_search_observer", *search_args, **search_kwargs)
+    triton = ImplBackend.call(
+        "_grid_search_observer_triton", *search_args, **search_kwargs
     )
-    token_args = args.model_copy(update={"strategy": QuantizationStrategy.TOKEN})
-    torch.manual_seed(0)
-    observed = flatten_for_calibration(
-        torch.randn(8, 1024, device="cuda", dtype=torch.bfloat16), "weight", args
-    )
-    search_args = (observed, args, token_args, 0.5, 5, 100.0, 2.4, 1.0, 1.0)
-    eager = ImplBackend.call("_grid_search_mse", *search_args)
-    triton = ImplBackend.call("_grid_search_mse_triton", *search_args)
     assert torch.equal(eager[0], triton[0])
     assert torch.equal(eager[1], triton[1])
 
@@ -205,19 +221,22 @@ def _qdq_kernel(
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("symmetric", [True, False])
 @pytest.mark.parametrize("num_bits", [4, 8])
-@pytest.mark.skipif(not torch.accelerator.is_available(), reason="requires CUDA Triton")
-def test_triton_qdq_matches_fake_quantize(num_bits, symmetric, dtype):
+@pytest.mark.parametrize("device", ["cuda", "xpu"])
+def test_triton_qdq_matches_fake_quantize(num_bits, symmetric, dtype, device):
     """The shared QDQ helper reproduces fake_quantize bit for bit."""
+    device_module = getattr(torch, device, None)
+    if device_module is None or not device_module.is_available():
+        pytest.skip(f"{device} is not available")
+
     args = QuantizationArgs(
         num_bits=num_bits,
         symmetric=symmetric,
         strategy=QuantizationStrategy.GROUP,
         group_size=128,
     )
-    token_args = args.model_copy(update={"strategy": QuantizationStrategy.TOKEN})
     torch.manual_seed(0)
     observed = flatten_for_calibration(
-        torch.randn(64, 1024, device="cuda", dtype=dtype), "weight", args
+        torch.randn(64, 1024, device=device, dtype=dtype), "weight", args
     )
     scale, zero_point = calculate_qparams(
         min_vals=torch.amin(observed, dim=(0, -1)),
@@ -225,9 +244,10 @@ def test_triton_qdq_matches_fake_quantize(num_bits, symmetric, dtype):
         quantization_args=args,
         global_scale=None,
     )
-    expected = fake_quantize(
-        observed, scale.unsqueeze(-1), zero_point.unsqueeze(-1), token_args
-    )
+    with patch_attr(args, "strategy", QuantizationStrategy.TOKEN):
+        expected = fake_quantize(
+            observed, scale.unsqueeze(-1), zero_point.unsqueeze(-1), args
+        )
 
     values = observed.reshape(-1).contiguous()
     result = torch.empty_like(values, dtype=torch.float32)
@@ -251,23 +271,55 @@ def test_triton_qdq_matches_fake_quantize(num_bits, symmetric, dtype):
     assert torch.equal(result.to(dtype).reshape(observed.shape), expected)
 
 
-def test_mse_triton_error_buffer_defaults():
-    args = QuantizationArgs(num_bits=8, symmetric=True, observer="mse")
-    observer = MovingAverageMSEObserver(base_name="weight", args=args)
-    assert observer.triton_error_buffer == 0.30
+@pytest.mark.parametrize("device", ["cuda", "xpu"])
+def test_triton_bf16_qdq_matches_fake_quantize_for_signed_values(device):
+    """BF16 QDQ must materialize rounding for negative normalized values."""
+    device_module = getattr(torch, device, None)
+    if device_module is None or not device_module.is_available():
+        pytest.skip(f"{device} is not available")
 
-    fp4_args = QuantizationArgs(num_bits=4, type="float", symmetric=True)
-    assert (
-        MemorylessMSEObserver(base_name="weight", args=fp4_args).triton_error_buffer
-        == 1.00
+    args = QuantizationArgs(
+        num_bits=4,
+        symmetric=True,
+        strategy=QuantizationStrategy.GROUP,
+        group_size=16,
     )
-    assert (
-        MovingAverageMSEObserver(base_name="weight", args=fp4_args).triton_error_buffer
-        == 1.00
+    observed = flatten_for_calibration(
+        torch.linspace(-4.0, 4.0, 64, device=device, dtype=torch.bfloat16).repeat(4, 1),
+        "weight",
+        args,
     )
+    scale, zero_point = calculate_qparams(
+        min_vals=torch.amin(observed, dim=(0, -1)),
+        max_vals=torch.amax(observed, dim=(0, -1)),
+        quantization_args=args,
+        global_scale=None,
+    )
+    with patch_attr(args, "strategy", QuantizationStrategy.TOKEN):
+        expected = fake_quantize(
+            observed, scale.unsqueeze(-1), zero_point.unsqueeze(-1), args
+        )
 
-    nvfp4 = NVFP4ExpandedMSEObserver(base_name="weight", args=args)
-    assert nvfp4.triton_error_buffer == 1.00
+    values = observed.reshape(-1).contiguous()
+    result = torch.empty_like(values, dtype=torch.float32)
+    q_min, q_max = calculate_range(args, values.device)
+    block = 1024
+    _qdq_kernel[(triton.cdiv(values.numel(), block),)](
+        values,
+        scale.reshape(-1).to(torch.float32).contiguous(),
+        zero_point.reshape(-1).to(torch.float32).contiguous(),
+        result,
+        values.numel(),
+        args.group_size,
+        float(q_min),
+        float(q_max),
+        QUANT_TYPE=0,
+        NUM_BITS=4,
+        HAS_ZP=False,
+        COMPUTE_DTYPE=2,
+        BLOCK=block,
+    )
+    assert torch.equal(result.to(torch.bfloat16).reshape(observed.shape), expected)
 
 
 @pytest.mark.parametrize(

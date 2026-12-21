@@ -44,8 +44,56 @@ if ! curl -sf "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1; then
   echo "[harness] launching serve script (output -> $SERVE_LOG)"
   # Capture the serve script's own output so a failed launch (e.g. a missing
   # binary) is visible in the reports dir instead of vanishing to /dev/null.
-  nohup bash "$SERVE_SCRIPT" "$@" > "$SERVE_LOG" 2>&1 &
+  # ``setsid`` gives the serve script its own process group so the harness can
+  # stop the server (and every TP/EP worker it spawned) as soon as the probe
+  # finishes, instead of leaving a multi-GPU SGLang instance running.
+  SERVER_STARTED=1
+  if command -v setsid >/dev/null 2>&1; then
+    setsid nohup bash "$SERVE_SCRIPT" "$@" > "$SERVE_LOG" 2>&1 &
+  else
+    nohup bash "$SERVE_SCRIPT" "$@" > "$SERVE_LOG" 2>&1 &
+  fi
+  SERVE_PID=$!
 fi
+
+stop_server() {
+  if [ "${SERVER_STARTED:-0}" != "1" ]; then
+    return
+  fi
+  echo "[harness] stopping inference server"
+  if [ -n "${SERVE_PID:-}" ]; then
+    kill -TERM -- "-$SERVE_PID" 2>/dev/null || kill -TERM "$SERVE_PID" 2>/dev/null || true
+  fi
+  for _ in $(seq 1 20); do
+    if ! curl -sf "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.5
+  done
+  if curl -sf "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1; then
+    if [ -n "${SERVE_PID:-}" ]; then
+      kill -KILL -- "-$SERVE_PID" 2>/dev/null || kill -KILL "$SERVE_PID" 2>/dev/null || true
+    fi
+    if command -v fuser >/dev/null 2>&1; then
+      fuser -k -TERM "${PORT}/tcp" >/dev/null 2>&1 || true
+      sleep 1
+      fuser -k -KILL "${PORT}/tcp" >/dev/null 2>&1 || true
+    fi
+  fi
+  SERVER_STARTED=0
+}
+trap stop_server EXIT
+cancel_smoke() {
+  # A superseded/canceled attempt must still leave an explicit result instead
+  # of ending with only "Terminated" in the stage log. Preserve an already
+  # written PASS/FAIL result if the signal lands during shutdown.
+  if [ ! -s "$RESULT" ]; then
+    write_result FAIL "smoke canceled"
+  fi
+  stop_server
+  exit 130
+}
+trap cancel_smoke INT TERM
 
 echo "[harness] waiting for 127.0.0.1:$PORT (model load can take many minutes)"
 ready=0
@@ -63,14 +111,35 @@ fi
 MODEL_ID=$(curl -sf "http://127.0.0.1:$PORT/v1/models" \
   | python3 -c 'import sys,json;print(json.load(sys.stdin)["data"][0]["id"])' 2>/dev/null)
 [ -z "$MODEL_ID" ] && MODEL_ID="$OUTPUT_DIR"
-echo "[harness] model id=$MODEL_ID; sending probe completion"
-RESP=$(curl -sf "http://127.0.0.1:$PORT/v1/completions" -H "Content-Type: application/json" \
-  -d "{\"model\":\"$MODEL_ID\",\"prompt\":\"1+1=\",\"max_tokens\":8,\"temperature\":0}" 2>/dev/null)
-if [ -n "$RESP" ] && printf "%s" "$RESP" | grep -q '"text"'; then
-  write_result PASS "completion ok"
+echo "[harness] model id=$MODEL_ID; sending chat probe"
+# Use the chat endpoint: a raw completion prompt such as "1+1=" can legally
+# degenerate into repeated tokens on chat-tuned checkpoints and still look like
+# a pass. A chat turn with a numeric question gives the gate a real signal.
+RESP=$(curl -sf "http://127.0.0.1:$PORT/v1/chat/completions" \
+  -H "Content-Type: application/json" \
+  -d "{\"model\":\"$MODEL_ID\",\"messages\":[{\"role\":\"user\",\"content\":\"What is 2+2? Answer with one number.\"}],\"max_tokens\":16,\"temperature\":0}" \
+  2>/dev/null)
+CONTENT=$(printf "%s" "$RESP" | python3 -c '
+import json
+import sys
+
+try:
+    data = json.load(sys.stdin)
+    print(data["choices"][0]["message"]["content"].strip())
+except Exception:
+    print("")
+' 2>/dev/null)
+if [ -n "$CONTENT" ] && printf "%s" "$CONTENT" | python3 -c '
+import re
+import sys
+
+text = sys.stdin.read()
+raise SystemExit(0 if re.search(r"(^|[^0-9])(4|four)([^0-9]|$)", text, re.I) else 1)
+'; then
+  write_result PASS "chat completion ok: $CONTENT"
   echo "[harness] PASS: $(printf "%s" "$RESP" | head -c 300)"
   exit 0
 fi
-write_result FAIL "probe completion failed"
+write_result FAIL "chat probe did not return 4"
 echo "[harness] FAIL: $(printf "%s" "$RESP" | head -c 300)"
 exit 1

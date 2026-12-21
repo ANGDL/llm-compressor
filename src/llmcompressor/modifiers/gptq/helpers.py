@@ -1,8 +1,8 @@
 import math
 import os
+from collections.abc import Iterator, Sequence
 
 import torch
-from llmcompressor._torch_accelerator_compat import accelerator_is_available
 import transformers
 from compressed_tensors.quantization import (
     ActivationOrdering,
@@ -17,8 +17,12 @@ from compressed_tensors.utils import (
     update_offload_parameter,
 )
 
+from llmcompressor._torch_accelerator_compat import accelerator_is_available
+from llmcompressor.modifiers.utils.pytorch_helpers import apply_loss_mask
+
 GPTQ_PRECISION = torch.float32
 MIN_BATCHED_CHOLESKY_SIZE = 16
+_AUTO_BATCH_MEMORY_FRACTION = 0.75
 _USE_INPLACE_HESSIAN = os.getenv("LLM_COMPRESSOR_USE_INPLACE_HESSIAN", "0").lower() in {
     "1",
     "true",
@@ -48,9 +52,11 @@ def make_empty_gptq_statistics(
     device: torch.device | str | None = None,
     count_device: torch.device | str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Create the Hessian and sample counter used by streaming collection."""
+    """Create a Hessian and its sequence counter for calibration."""
     resolved_device = device if device is not None else module.weight.device
-    resolved_count_device = count_device if count_device is not None else resolved_device
+    resolved_count_device = (
+        count_device if count_device is not None else resolved_device
+    )
     return (
         make_empty_hessian(module, device=torch.device(resolved_device)),
         torch.zeros((), dtype=torch.int64, device=resolved_count_device),
@@ -62,6 +68,7 @@ def accumulate_hessian(
     module: torch.nn.Module,
     hessian: torch.Tensor,
     num_samples: torch.Tensor,
+    mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Accumulate one module-input batch into its GPTQ Hessian statistics.
 
@@ -69,6 +76,21 @@ def accumulate_hessian(
     hook caller to retain. Linear, Conv1D, and Conv2d inputs are reshaped into
     the common ``[input_features, observations]`` representation first.
     """
+    accumulate_hessian_(inp, module, hessian, num_samples, mask)
+    return hessian, num_samples
+
+
+def accumulate_hessian_(
+    inp: torch.Tensor,
+    module: torch.nn.Module,
+    hessian: torch.Tensor,
+    num_samples: torch.Tensor,
+    mask: torch.Tensor | None = None,
+) -> int:
+    """Update statistics in place and return the number of retained input rows."""
+    if mask is not None and isinstance(module, torch.nn.Conv2d):
+        raise ValueError("Token masking is not supported for Conv2d modules")
+
     inp = inp.to(device=hessian.device)
     if len(inp.shape) == 2:
         inp = inp.unsqueeze(0)
@@ -78,9 +100,8 @@ def accumulate_hessian(
     num_added = inp.shape[0]
     match module:
         case torch.nn.Linear() | transformers.Conv1D():
-            if len(inp.shape) == 3:
-                inp = inp.reshape((-1, inp.shape[-1]))
-            inp = inp.t()
+            # [batch, seq_len, in_features] -> [kept_tokens, in_features]
+            inp = apply_loss_mask(inp, mask).t()
         case torch.nn.Conv2d():
             unfold = torch.nn.Unfold(
                 module.kernel_size,
@@ -98,7 +119,7 @@ def accumulate_hessian(
     else:
         inp = math.sqrt(2) * inp
         hessian += inp.matmul(inp.t())
-    return hessian, num_samples
+    return inp.shape[1]
 
 
 def prepare_batch(
@@ -119,13 +140,14 @@ def prepare_batch(
     dictionaries, normalizes its Hessian, and stacks it with weights and
     observer qparams for a single call to ``quantize_weight``.
     """
-    hessian_list = []
-    for module in batch:
+    first_hessian = hessians_by_module[batch[0]]
+    hessians = first_hessian.new_empty((len(batch), *first_hessian.shape))
+    del first_hessian
+    for index, module in enumerate(batch):
         hessian = hessians_by_module.pop(module)
         num_samples = num_samples_by_module.pop(module).to(device=hessian.device)
-        hessian_list.append(hessian / num_samples)
-    hessians = torch.stack(hessian_list)
-    del hessian_list
+        torch.div(hessian, num_samples, out=hessians[index])
+        del hessian
 
     weights = torch.empty(
         (len(batch), *batch[0].weight.shape),
@@ -178,30 +200,69 @@ def assign_batches(
     module_list: list[torch.nn.Module],
     batched_quantization: str | int | None,
     block_size: int,
+    *,
+    batch_size_cap: int | None = None,
 ) -> list[list[torch.nn.Module]]:
-    """Partition modules into compatible GPTQ execution batches based on
-    having the same batch_key.
+    """Partition modules into compatible GPTQ execution batches."""
+    return list(
+        iter_batches(
+            module_list, batched_quantization, block_size, batch_size_cap=batch_size_cap
+        )
+    )
 
-    ``None`` produces singleton batches; an integer caps every compatible
-    batch; and ``"auto"`` derives a cap from the available CUDA memory.
+
+def iter_batches(
+    module_list: list[torch.nn.Module],
+    batched_quantization: str | int | None,
+    block_size: int,
+    *,
+    batch_size_cap: int | None = None,
+) -> Iterator[list[torch.nn.Module]]:
+    """Yield compatible GPTQ batches, sizing each auto batch from live memory.
+
+    The caller must finish and release one batch before requesting the next.
+    ``batch_size_cap`` is an optional upper bound from the caller.
     """
-    if batched_quantization is None:
-        return [[module] for module in module_list]
+    if batch_size_cap is not None and (
+        isinstance(batch_size_cap, bool)
+        or not isinstance(batch_size_cap, int)
+        or batch_size_cap <= 0
+    ):
+        raise ValueError("batch_size_cap must be a positive integer or None")
 
-    batches: list[list[torch.nn.Module]] = []
+    if batched_quantization is None:
+        for module in module_list:
+            yield [module]
+        return
+
+    if batched_quantization != "auto" and not isinstance(batched_quantization, int):
+        raise ValueError(
+            f"Unknown batched_quantization value: {batched_quantization!r}"
+        )
     pending: dict[tuple, list[torch.nn.Module]] = {}
     for module in module_list:
         key = batch_key(module)
         if key is None:
-            batches.append([module])
+            yield [module]
         else:
             pending.setdefault(key, []).append(module)
 
     for members in pending.values():
-        max_batch = max_batch_size(members[0], batched_quantization, block_size)
-        for start in range(0, len(members), max_batch):
-            batches.append(members[start : start + max_batch])
-    return batches
+        start = 0
+        while start < len(members):
+            upper = min(len(members) - start, batch_size_cap or len(members))
+            if isinstance(batched_quantization, int):
+                size = min(upper, batched_quantization)
+            else:
+                device = get_execution_device(members[start])
+                available_bytes = available_batch_bytes(device) if upper > 1 else None
+                size = (
+                    _fit_batch_size(members[start], upper, block_size, available_bytes)
+                    if available_bytes is not None
+                    else min(upper, batch_size_cap or 1)
+                )
+            yield members[start : start + size]
+            start += size
 
 
 def batch_key(module: torch.nn.Module) -> tuple | None:
@@ -228,37 +289,125 @@ def batch_key(module: torch.nn.Module) -> tuple | None:
     )
 
 
-def max_batch_size(
-    module: torch.nn.Module, batched_quantization: str | int, block_size: int
-) -> int:
-    """Return the safe batch cap for one representative compatible module.
+def available_batch_bytes(device: torch.device | str) -> int | None:
+    """Return reusable accelerator memory after the GPTQ batch headroom."""
 
-    An explicit integer cap bypasses memory estimation. ``"auto"`` reserves
-    75% of currently free CUDA memory for the largest estimated GPTQ phase.
+    device = torch.device(device)
+    if device.type not in {"cuda", "xpu"} or not accelerator_is_available():
+        return None
+    device_module = torch.get_device_module(device)
+    mem_get_info = getattr(device_module, "mem_get_info", None)
+    if not callable(mem_get_info):
+        return None
+    free_bytes, _ = mem_get_info(device)
+    memory_reserved = getattr(device_module, "memory_reserved", None)
+    memory_allocated = getattr(device_module, "memory_allocated", None)
+    if callable(memory_reserved) and callable(memory_allocated):
+        cached_bytes = int(memory_reserved(device)) - int(memory_allocated(device))
+        free_bytes += max(0, cached_bytes)
+    return int(free_bytes * _AUTO_BATCH_MEMORY_FRACTION)
+
+
+def quantization_batch_peak_bytes(
+    module: torch.nn.Module, batch_size: int, block_size: int
+) -> int:
+    """Estimate additional peak bytes while quantizing a resident batch.
+
+    Existing module weights and Hessian accumulators are already reflected in
+    live memory. The stack is normalized into its destination and reused by
+    the solve. Temporary buffers are counted by the phase where they are live.
+    The device budget keeps headroom for allocator and backend-specific scratch.
     """
+    out_features = module.weight.shape[0]
+    in_features = module.weight.numel() // out_features
+    width = min(block_size, in_features)
+    itemsize = GPTQ_PRECISION.itemsize
+    weight_bytes = out_features * in_features * itemsize
+    hessian_bytes = in_features**2 * itemsize
+    stack_bytes = batch_size * (weight_bytes + hessian_bytes)
+
+    actorder = getattr_chain(module, "quantization_scheme.weights.actorder", None)
+    permutation_bytes = batch_size * in_features * torch.int64.itemsize
+    ordering_scratch = (
+        max(hessian_bytes, weight_bytes) + 2 * permutation_bytes if actorder else 0
+    )
+    factorization_batch = (
+        batch_size if batch_size >= MIN_BATCHED_CHOLESKY_SIZE else 1
+    )
+    factorization_scratch = (2 * factorization_batch + 1) * hessian_bytes
+    solve_scratch = batch_size * itemsize * (
+        out_features * (in_features + 8 * width + 2) + width * in_features
+    )
+    if actorder:
+        solve_scratch += 2 * permutation_bytes
+        factorization_scratch += 2 * permutation_bytes
+    return stack_bytes + max(ordering_scratch, factorization_scratch, solve_scratch)
+
+
+def _fit_batch_size(
+    module: torch.nn.Module, upper: int, block_size: int, available_bytes: int
+) -> int:
+    low, high = 1, upper
+    while low < high:
+        middle = (low + high + 1) // 2
+        if quantization_batch_peak_bytes(module, middle, block_size) <= available_bytes:
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
+def predict_batch_size(
+    modules: Sequence[torch.nn.Module],
+    batched_quantization: str | int | None,
+    block_size: int,
+    available_bytes: int | None,
+) -> int:
+    """Predict one compatible batch upper bound from module and device bytes.
+
+    Modules are grouped by :func:`batch_key`. The returned cap is the minimum
+    safe cap across those groups so the streaming owner update can pass one
+    integer to every GPTQ batch. Activation and token workspaces are already
+    reflected in ``available_bytes`` because this prediction runs after the
+    owner window is resident.
+    """
+    if batched_quantization is None:
+        return 1
     if isinstance(batched_quantization, int):
         return batched_quantization
-
-    out_features, in_features = module.weight.shape
-    device = get_execution_device(module)
-    weight_size = out_features * in_features
-    hessian_size = in_features * in_features
-    block_matrix_size = out_features * block_size
-    quantization_peak = (
-        hessian_size  # stacked Hessian, reused in place as its inverse
-        + 3 * weight_size  # module weight, stacked working weight, and w_err
-        + 4 * block_matrix_size  # W1, Q1, Err1, and losses1
-    )
-    actorder_peak = (
-        3 * hessian_size  # original Hessian and both gather outputs
-        + 2 * weight_size  # module weight and stacked working weight
-    )
-    per_module_bytes = max(quantization_peak, actorder_peak) * 4
-
-    if torch.device(device).type != "cuda" or not accelerator_is_available():
+    if batched_quantization != "auto":
+        raise ValueError(
+            f"Unknown batched_quantization value: {batched_quantization!r}"
+        )
+    if not modules or available_bytes is None or available_bytes <= 0:
         return 1
-    free_bytes, _ = torch.get_device_module().mem_get_info(device)
-    return max(1, int(free_bytes * 0.75) // per_module_bytes)
+
+    groups: dict[object, list[torch.nn.Module]] = {}
+    for module in modules:
+        key = batch_key(module)
+        if key is not None:
+            groups.setdefault(key, []).append(module)
+    if not groups:
+        return 1
+
+    upper = max(len(members) for members in groups.values())
+    return min(
+        _fit_batch_size(members[0], upper, block_size, available_bytes)
+        for members in groups.values()
+    )
+
+
+def quantization_peak_bytes(module: torch.nn.Module, block_size: int) -> int:
+    """Estimate a single-module GPTQ update from its shape and scheme."""
+    return quantization_batch_peak_bytes(module, 1, block_size)
+
+
+def permute_weight_columns(weights: torch.Tensor, permutation: torch.Tensor) -> None:
+    """Reorder working weights using a single matrix of scratch."""
+    scratch = torch.empty_like(weights[0])
+    for weight, indices in zip(weights, permutation):
+        torch.index_select(weight, -1, indices, out=scratch)
+        weight.copy_(scratch)
 
 
 def apply_activation_ordering(
@@ -279,31 +428,16 @@ def apply_activation_ordering(
             " are supported for GPTQ."
         )
 
-    num_rows, num_columns = weights.shape[-2:]
     perm = torch.argsort(
         torch.diagonal(hessians, dim1=-2, dim2=-1), dim=-1, descending=True
     )
-    hessian_perm = perm.to(device=hessians.device)
     weight_perm = perm.to(device=weights.device)
-    permuted_hessians = torch.gather(
-        hessians,
-        -1,
-        hessian_perm.unsqueeze(-2).expand(-1, num_columns, -1),
-    )
-    permuted_hessians = torch.gather(
-        permuted_hessians,
-        -2,
-        hessian_perm.unsqueeze(-1).expand(-1, -1, num_columns),
-    )
-    hessians.copy_(permuted_hessians)
-    del permuted_hessians
-
-    permuted_weights = torch.gather(
-        weights,
-        -1,
-        weight_perm.unsqueeze(-2).expand(-1, num_rows, -1),
-    )
-    weights.copy_(permuted_weights)
+    scratch = torch.empty_like(hessians[0])
+    for hessian, indices in zip(hessians, perm):
+        torch.index_select(hessian, -2, indices, out=scratch)
+        torch.index_select(scratch, -1, indices, out=hessian)
+    del scratch
+    permute_weight_columns(weights, weight_perm)
     return weights, hessians, weight_perm
 
 

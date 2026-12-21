@@ -15,11 +15,12 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-from compressed_tensors.offload import align_module_device, set_onload_device
+from compressed_tensors.offload import set_onload_device
 from compressed_tensors.quantization import QuantizationArgs, QuantizationScheme
 
 from llmcompressor.core import State
 from llmcompressor.modifiers.gptq import GPTQModifier
+from llmcompressor.modifiers.gptq.base import _GPTQ_Q_PARAMS
 from tests.testing_utils import requires_gpu, torchrun
 
 HIDDEN = 64
@@ -71,7 +72,7 @@ def test_gptq_distributed_global_scale_writeback():
     modifier.on_calibration_start(state, None)
 
     torch.manual_seed(100 + dist.get_rank())  # different calibration data per rank
-    modules = [m for m in model.modules() if isinstance(m, nn.Linear)]
+    modules = {name: m for name, m in model.named_modules() if isinstance(m, nn.Linear)}
     for _ in range(4):
         model(torch.randn(2, 8, HIDDEN, device=device))
 
@@ -79,17 +80,77 @@ def test_gptq_distributed_global_scale_writeback():
 
     # weight_global_scale must be consistently shaped across ranks, asserted
     # before any collective so a regression fails fast rather than deadlocking
-    for module in modules:
+    for module in modules.values():
+        assert torch.all(module.weight_scale > 0), "weight_scale must be positive"
         assert module.weight_global_scale.shape == torch.Size([1])
         assert module.weight_global_scale.dtype == torch.float32
+        assert torch.all(
+            module.weight_global_scale > 0
+        ), "weight_global_scale must be positive"
 
-    # quantized weights are broadcast, so they must be identical on every rank
+    # Every GPTQ parameter broadcast from the owning rank must match on all ranks.
     world_size = dist.get_world_size()
-    for module in modules:
-        with align_module_device(module):
-            weight = module.weight.detach().to(device=device, dtype=torch.float32)
-        gathered = [torch.empty_like(weight) for _ in range(world_size)]
-        dist.all_gather(gathered, weight)
-        assert all(torch.equal(gathered[0], other) for other in gathered[1:])
+    qparam_names = [*_GPTQ_Q_PARAMS]
+    if "weight_global_scale" not in qparam_names:
+        # Keep this regression check independent of the production broadcast list.
+        qparam_names.append("weight_global_scale")
+    for module in modules.values():
+        for qparam_name in qparam_names:
+            qparam = getattr(module, qparam_name).detach().to(device=device)
+            gathered_qparams = [torch.empty_like(qparam) for _ in range(world_size)]
+            dist.all_gather(gathered_qparams, qparam)
+            assert all(
+                torch.equal(gathered_qparams[0], other)
+                for other in gathered_qparams[1:]
+            ), f"{qparam_name} differs across ranks"
 
     dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="Requires Gloo")
+def test_gptq_distributed_sparse_routes(tmp_path):
+    torch.multiprocessing.spawn(
+        _sparse_routes_worker, args=((tmp_path / "init").as_uri(),), nprocs=2
+    )
+
+
+def _sparse_routes_worker(rank, init_method):
+    """Each expert's only inputs can be on the other rank, or absent globally."""
+    from llmcompressor.modifiers.gptq import base
+
+    dist.init_process_group(
+        "gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=45),
+    )
+    try:
+        torch.manual_seed(7)
+        model = _ToyModel(hidden=4, num_layers=3)
+        modifier = GPTQModifier(scheme="W8A8", actorder=None, batched_quantization=1)
+        state = State(model=model)
+        modifier.on_initialize(state)
+        modifier.on_calibration_start(state, None)
+        # The two ranks insert equal-width modules in different orders.
+        model.layers[1 - rank](torch.eye(4) * (rank + 1))
+        model.layers[2](torch.empty(0, 4))
+        original = base.quantize_weight
+        captured = []
+
+        def record(**kwargs):
+            captured.append(kwargs["hessians"].clone().squeeze(0))
+            return original(**kwargs)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(base, "quantize_weight", record)
+            modifier.on_sequential_epoch_end(state, None, dict(model.named_modules()))
+        # Module i belongs to rank i % 2. Its input was on rank 1 - i.
+        expected = [2 * (2 - rank) ** 2 * torch.eye(4)]
+        if rank == 0:
+            expected.append(torch.eye(4))
+        torch.testing.assert_close(captured, expected)
+        assert not modifier._num_rows
+        modifier.on_calibration_end(state, None)
+    finally:
+        dist.destroy_process_group()

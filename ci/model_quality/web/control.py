@@ -19,6 +19,7 @@ from .audit import (
     request_fingerprint,
     timestamp_token,
 )
+from .cleanup import quantized_remnants, remove_quantized_remnants
 from .executors import DispatchResult, ExecutorAdapter, LaunchSpec, create_executor
 from .jobs import (
     ACTIVE_JOB_STATUSES,
@@ -28,9 +29,9 @@ from .jobs import (
     settle_model_group,
 )
 from .plans import (
+    SKIPPABLE_STAGES,
     LaunchPolicy,
     PlanService,
-    SKIPPABLE_STAGES,
     build_eval_command,
     validate_evaluation_command,
     validate_inference_config,
@@ -104,6 +105,33 @@ def _timestamp(value: Any) -> float:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.timestamp()
+
+
+def _run_launch_defaults(
+    run_dir: Path, plan: dict[str, Any], request: dict[str, Any]
+) -> tuple[Any, Any]:
+    """Resolve inference/evaluation settings for retries and stage reruns.
+
+    A stage rerun often receives only an idempotency key from the UI/API. Reuse
+    the original run settings so runtime-smoke keeps targeting the prestarted
+    container instead of silently dropping to the in-executor path.
+    """
+
+    marker = read_json(run_dir / "run.json")
+    marker = marker if isinstance(marker, dict) else {}
+    source = plan.get("source_request")
+    source = source if isinstance(source, dict) else {}
+
+    def first(key: str) -> Any:
+        value = request.get(key)
+        if value is not None:
+            return value
+        value = marker.get(key)
+        if value is not None:
+            return value
+        return source.get(key)
+
+    return first("inference"), first("evaluation_command")
 
 
 class ControlPlane:
@@ -315,11 +343,8 @@ class ControlPlane:
         # evaluation configuration so stages like runtime-smoke still target the
         # prestarted container instead of silently dropping to the in-executor
         # path. The request may still override either.
-        marker = read_json(run_dir / "run.json")
-        marker = marker if isinstance(marker, dict) else {}
-        inference = request.get("inference", marker.get("inference"))
-        evaluation_command = request.get(
-            "evaluation_command", marker.get("evaluation_command")
+        inference, evaluation_command = _run_launch_defaults(
+            run_dir, plan, request
         )
         return self._launch(
             plan=plan,
@@ -461,6 +486,142 @@ class ControlPlane:
         )
         self.idempotency.complete(key, response)
         return response
+
+    def cleanup_artifacts(
+        self,
+        run_id: str,
+        model_id: str,
+        request: dict[str, Any],
+        principal: Principal,
+    ) -> dict[str, Any]:
+        """Delete quantized tensors left by a failed or completed task.
+
+        The operation is intentionally narrow: only tensor files under the
+        model output directory and the transient ``work`` directory are
+        removed. Logs, reports, configuration and attempt state survive so the
+        failure remains inspectable. A completed artifact requires ``force``
+        because removing it makes the model unavailable for validation,
+        inference, evaluation and publish.
+        """
+
+        principal.require("retry")
+        model = self.store.get_model(run_id, model_id)
+        active = [
+            job["job_id"]
+            for job in self.jobs.list_jobs(run_id, model_id=model_id)
+            if job.get("status") in ACTIVE_JOB_STATUSES
+        ]
+        if active:
+            raise ConflictError(
+                "cannot delete artifacts while jobs are active: "
+                + ", ".join(sorted(active))
+            )
+
+        attempts = model.get("attempts") or []
+        requested_attempt = request.get("attempt_id")
+        if requested_attempt:
+            requested_attempt = safe_component(requested_attempt, "attempt_id")
+            attempt = next(
+                (
+                    item
+                    for item in attempts
+                    if item.get("attempt_id") == requested_attempt
+                ),
+                None,
+            )
+            if attempt is None:
+                raise NotFoundError(
+                    f"attempt {requested_attempt!r} was not found for {model_id!r}"
+                )
+        else:
+            current_id = model.get("attempt_id")
+            attempt = next(
+                (
+                    item
+                    for item in attempts
+                    if current_id and item.get("attempt_id") == current_id
+                ),
+                None,
+            )
+            if attempt is None:
+                attempt = next(
+                    (item for item in attempts if item.get("current")),
+                    attempts[0] if attempts else None,
+                )
+
+        attempt_stages = (attempt or {}).get("stages") or {}
+        quantize_status = str(
+            attempt_stages.get("quantize", model["stages"].get("quantize", "PENDING"))
+        ).upper()
+        model_status = str(model.get("status", "UNKNOWN")).upper()
+        force = bool(request.get("force"))
+        succeeded = {"PASS", "PASSED", "SUCCESS", "SUCCEEDED"}
+        cleanup_failure_statuses = {
+            "FAIL",
+            "FAILED",
+            "CANCELED",
+            "RESOURCE_TIMEOUT",
+            "EXPIRED",
+            "WARN",
+        }
+        failed = (
+            quantize_status in cleanup_failure_statuses
+            or model_status in cleanup_failure_statuses
+        )
+        if quantize_status in succeeded and not force:
+            raise ConflictError(
+                "quantization already produced a complete artifact; "
+                "pass force=true after confirming it can be discarded"
+            )
+        if not failed and not force:
+            raise ConflictError("only failed or canceled tasks can be cleaned")
+
+        model_dir = self.root / safe_component(run_id, "run_id") / safe_component(
+            model_id, "model_id"
+        )
+        preview = bool(request.get("preview"))
+        if preview:
+            result = quantized_remnants(model_dir)
+        else:
+            key = self._resolve_key(
+                request,
+                action="model.artifacts.cleanup",
+                target=f"{run_id}/{model_id}",
+            )
+            claim = self.idempotency.begin(key, {"run_id": run_id, **request})
+            if claim["replayed"]:
+                return claim["response"]
+            try:
+                result = remove_quantized_remnants(model_dir)
+            except Exception as error:
+                self.idempotency.fail(key, str(error))
+                raise
+
+        response = {
+            "run_id": run_id,
+            "model_id": model_id,
+            "attempt_id": (attempt or {}).get("attempt_id"),
+            "model_status": model_status,
+            "quantize_status": quantize_status,
+            "preview": preview,
+            "deleted": not preview,
+            **result,
+        }
+        if not preview:
+            self.audit.record(
+                actor=principal.actor,
+                action="model.artifacts.cleanup",
+                target=f"{run_id}/{model_id}",
+                result="ACCEPTED",
+                request=request,
+                details=response,
+            )
+            self.idempotency.complete(key, response)
+        return response
+
+    # Backward-compatible name for callers created before successful artifacts
+    # could also be cleaned.
+    cleanup_failed_artifacts = cleanup_artifacts
 
     # ------------------------------------------------------------------- jobs
 
@@ -726,13 +887,19 @@ class ControlPlane:
         evaluation_command = request.get("evaluation_command")
         if evaluation_command is None and request.get("evaluation_tool"):
             evaluation_command = build_eval_command(request, policy=self.policy)
+        default_inference, default_evaluation = _run_launch_defaults(
+            run_dir, plan, request
+        )
+        inference = request.get("inference") or default_inference
+        if evaluation_command is None:
+            evaluation_command = default_evaluation
         return self._launch(
             plan=plan,
             plan_hash=plan.get("plan_hash"),
             attempt_id=attempt_id,
             run_mode=run_mode,
             git_sha=plan.get("git_sha", "local"),
-            inference=request.get("inference"),
+            inference=inference,
             evaluation_command=evaluation_command,
             principal=principal,
             reason="rerun",
@@ -1058,6 +1225,8 @@ class ControlPlane:
                 "created_at": utc_now(),
             }
         )
+        previous_inference = run_record.get("inference")
+        previous_evaluation = run_record.get("evaluation_command")
         run_record.update(
             {
                 "run_id": run_id,
@@ -1066,8 +1235,14 @@ class ControlPlane:
                 "plan_hash": plan_hash,
                 "updated_at": utc_now(),
                 "last_actor": principal.actor,
-                "inference": inference,
-                "evaluation_command": evaluation_command,
+                "inference": (
+                    inference if inference is not None else previous_inference
+                ),
+                "evaluation_command": (
+                    evaluation_command
+                    if evaluation_command is not None
+                    else previous_evaluation
+                ),
                 "canceled": False,
             }
         )

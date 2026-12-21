@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -16,16 +17,18 @@ from safetensors import safe_open
 from llmcompressor.transformers.utils import RECIPE_FILE_NAME
 
 from ._logging import streaming_logger
-from .artifacts import ArtifactStore, fingerprint_checkpoint
+from .artifacts import ArtifactCompatibilityError, ArtifactStore, fingerprint_checkpoint
 from .materialization import CastWeightMaterializer, WeightMaterializer
 
 __all__ = ["finalize_streaming_checkpoint"]
 
 _INDEX_NAME = "model.safetensors.index.json"
 _FINALIZED = "FINALIZED"
+_PUBLISH_STATE_SUFFIX = ".publish-state.json"
 
 
 def _atomic_json(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
         with temporary.open("w", encoding="utf-8") as file:
@@ -36,6 +39,121 @@ def _atomic_json(path: Path, value: Any) -> None:
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _publication_record(path: Path, fingerprint: str) -> dict[str, Any]:
+    """Record small output metadata without reading multi-terabyte payloads."""
+    return {
+        "version": 1,
+        "request_fingerprint": fingerprint,
+        "metadata": {
+            name: hashlib.sha256((path / name).read_bytes()).hexdigest()
+            for name in ("config.json", _INDEX_NAME, RECIPE_FILE_NAME)
+            if (path / name).is_file()
+        },
+        "shards": {
+            shard.name: shard.stat().st_size for shard in path.glob("*.safetensors")
+        },
+    }
+
+
+def validate_published_output(path: Path, fingerprint: str) -> None:
+    """Only reuse a matching publication with a complete indexed tensor set."""
+    try:
+        record = json.loads((path / _FINALIZED).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ArtifactCompatibilityError(
+            f"Invalid or legacy FINALIZED marker in {path}. Use a new directory."
+        ) from error
+    if not isinstance(record, dict) or record.get("request_fingerprint") != fingerprint:
+        raise ArtifactCompatibilityError(
+            f"Published output {path} belongs to a different run"
+        )
+    if record != _publication_record(path, fingerprint):
+        raise ArtifactCompatibilityError(
+            f"Incomplete or changed published output: {path}"
+        )
+    index = json.loads((path / _INDEX_NAME).read_text(encoding="utf-8"))
+    actual = {}
+    for name in record["shards"]:
+        headers, _ = _read_shard_headers(path / name)
+        for key in headers:
+            if key in actual:
+                raise ArtifactCompatibilityError(f"Duplicate published tensor {key}")
+            actual[key] = name
+    if not actual or actual != index["weight_map"]:
+        raise ArtifactCompatibilityError("Published shards disagree with the index")
+
+
+def _publish_state_path(staging: Path) -> Path:
+    return staging.parent / f".{staging.name}{_PUBLISH_STATE_SUFFIX}"
+
+
+def _write_publish_state(path: Path, *, phase: str, **values: Any) -> None:
+    _atomic_json(
+        path,
+        {
+            "schema_version": 1,
+            "phase": phase,
+            **values,
+        },
+    )
+
+
+def _read_publish_state(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise RuntimeError(f"Cannot read publish state {path}") from error
+    if value.get("schema_version") != 1 or not value.get("phase"):
+        raise RuntimeError(f"Invalid publish state {path}")
+    return value
+
+
+def _recover_published_output(
+    *,
+    state_path: Path,
+    output: Path,
+    backup: Path,
+    fingerprint: str | None,
+) -> bool:
+    state = _read_publish_state(state_path)
+    if state is None:
+        return False
+    phase = state["phase"]
+    if phase == "installed" or phase == "cleaned":
+        if output.is_dir() and (output / _FINALIZED).is_file():
+            if fingerprint is None:
+                raise ArtifactCompatibilityError("Cannot verify installed publication")
+            validate_published_output(output, fingerprint)
+            shutil.rmtree(output / ".streaming-state", ignore_errors=True)
+            if backup.exists():
+                shutil.rmtree(backup)
+            state_path.unlink(missing_ok=True)
+            return True
+        raise RuntimeError(
+            f"Publish state {state_path} says output is installed but output "
+            "is incomplete"
+        )
+    if phase == "backed_up" and backup.exists() and not output.exists():
+        os.replace(backup, output)
+        _sync_directory(output.parent)
+        state_path.unlink(missing_ok=True)
+        return False
+    return False
+
+
+def _sync_directory(path: Path) -> None:
+    try:
+        descriptor = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def _dtype_size(dtype_name: str) -> int:
@@ -158,15 +276,25 @@ def finalize_streaming_checkpoint(
     overwrite_output: bool = False,
     recipe_yaml: str | None = None,
     expected_run_fingerprint: str | None = None,
+    request_fingerprint: str | None = None,
 ) -> Path:
     """Publish complete staging shards as a standard indexed checkpoint."""
     source_dir = Path(checkpoint).expanduser().resolve()
     staging = Path(staging_dir).expanduser().resolve()
     output = Path(output_dir).expanduser().resolve()
+    publish_state = _publish_state_path(staging)
+    backup = staging.parent / "replaced-output"
     if not source_dir.is_dir():
         raise ValueError(f"checkpoint must be a directory: {source_dir}")
     if output == source_dir:
         raise ValueError("output_dir must differ from the source checkpoint")
+    if publish_in_place and _recover_published_output(
+        state_path=publish_state,
+        output=output,
+        backup=backup,
+        fingerprint=request_fingerprint or expected_run_fingerprint,
+    ):
+        return output
     if output.exists() and any(output.iterdir()) and not overwrite_output:
         raise FileExistsError(f"Refusing to overwrite existing output: {output}")
     if publish_in_place and staging.stat().st_dev != output.parent.stat().st_dev:
@@ -184,6 +312,24 @@ def finalize_streaming_checkpoint(
         raise ValueError(
             "Calibration artifacts belong to a different source checkpoint"
         )
+    # Standalone finalize has no caller-supplied run ID. Reconstruct it
+    # independently so swapping either artifacts or staged shards fails closed.
+    writer_path = staging / "writer.json"
+    if writer_path.is_file() or expected_run_fingerprint is None:
+        if not writer_path.is_file():
+            raise ArtifactCompatibilityError("Missing staging writer identity")
+        writer = json.loads(writer_path.read_text(encoding="utf-8"))
+        scheme = writer.get("scheme_fingerprint")
+        if scheme is not None:
+            actual = store.quantization_fingerprint(scheme)
+            if writer.get("run_fingerprint") != actual or (
+                expected_run_fingerprint is not None
+                and expected_run_fingerprint != actual
+            ):
+                raise ArtifactCompatibilityError("Staging belongs to a different run")
+            expected_run_fingerprint = actual
+        elif expected_run_fingerprint is None:
+            raise ArtifactCompatibilityError("Missing staging calibration identity")
     materializer = materializer or CastWeightMaterializer()
     source = materializer.create_source(str(source_dir))
     source_names = set(source.tensor_names())
@@ -360,7 +506,8 @@ def finalize_streaming_checkpoint(
         if copy_auxiliary_files:
             for path in source_dir.iterdir():
                 if (
-                    path.name in {"config.json", RECIPE_FILE_NAME, _INDEX_NAME}
+                    path.name
+                    in {"config.json", RECIPE_FILE_NAME, _INDEX_NAME, _FINALIZED}
                     or path.suffix == ".safetensors"
                 ):
                     continue
@@ -372,10 +519,20 @@ def finalize_streaming_checkpoint(
 
         if validate_config:
             _validate_transformers_config(temporary)
-        (temporary / _FINALIZED).write_bytes(b"")
+        _atomic_json(
+            temporary / _FINALIZED,
+            _publication_record(
+                temporary, request_fingerprint or expected_run_fingerprint
+            ),
+        )
         if publish_in_place:
-            shutil.rmtree(states_dir)
-            backup = temporary.parent / "replaced-output"
+            _write_publish_state(
+                publish_state,
+                phase="ready",
+                staging=str(temporary),
+                output=str(output),
+                backup=str(backup),
+            )
             if backup.exists():
                 raise FileExistsError(
                     f"Cannot safely replace output while backup exists: {backup}"
@@ -387,14 +544,38 @@ def finalize_streaming_checkpoint(
                     replaced = True
                 else:
                     output.rmdir()
+            _write_publish_state(
+                publish_state,
+                phase="backed_up",
+                staging=str(temporary),
+                output=str(output),
+                backup=str(backup),
+            )
             try:
                 os.replace(temporary, output)
+                _sync_directory(output.parent)
+                _write_publish_state(
+                    publish_state,
+                    phase="installed",
+                    staging=str(temporary),
+                    output=str(output),
+                    backup=str(backup),
+                )
+                shutil.rmtree(output / ".streaming-state", ignore_errors=True)
+                _write_publish_state(
+                    publish_state,
+                    phase="cleaned",
+                    staging=str(temporary),
+                    output=str(output),
+                    backup=str(backup),
+                )
             except Exception:
                 if replaced and not output.exists():
                     os.replace(backup, output)
                 raise
             if replaced:
                 shutil.rmtree(backup)
+            publish_state.unlink(missing_ok=True)
         else:
             if overwrite_output and output.exists():
                 if any(output.iterdir()):

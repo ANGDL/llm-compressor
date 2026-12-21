@@ -19,6 +19,7 @@ from llmcompressor.streaming.materialization import (
     WeightMaterializer,
     materialize_weights,
 )
+from llmcompressor.utils.helpers import disable_hf_kernels
 
 from .host_memory import HostMemoryBudget
 
@@ -82,6 +83,7 @@ def build_meta_model(
             model = factory(*args, **kwargs)
     if not isinstance(model, nn.Module):
         raise TypeError("Meta model factory must return torch.nn.Module")
+    disable_hf_kernels(model)
     return model
 
 
@@ -222,6 +224,27 @@ class TargetWeightLoader:
     ) -> TargetLoadPlan:
         """Resolve model aliases and source names without loading tensors."""
 
+        return self._plan(target_name, allow_missing_state, {})
+
+    def plan_targets(
+        self,
+        target_names: Sequence[str],
+        *,
+        allow_missing_state: bool = False,
+    ) -> tuple[TargetLoadPlan, ...]:
+        """Share fallback alias lookups across one planning pass."""
+
+        aliases: dict[bool, dict[int, list[str]]] = {}
+        return tuple(
+            self._plan(name, allow_missing_state, aliases) for name in target_names
+        )
+
+    def _plan(
+        self,
+        target_name: str,
+        allow_missing_state: bool,
+        aliases: dict[bool, dict[int, list[str]]],
+    ) -> TargetLoadPlan:
         if target_name in self._active_targets:
             raise RuntimeError(
                 f"Target {target_name!r} is already materialized"
@@ -243,12 +266,14 @@ class TargetWeightLoader:
             parameter_groups,
             parameters=True,
             allow_missing=allow_missing_state,
+            alias_cache=aliases,
         )
         buffer_sources = self._resolve_sources(
             target_name,
             buffer_groups,
             parameters=False,
             allow_missing=allow_missing_state,
+            alias_cache=aliases,
         )
         parameter_groups = [
             group
@@ -381,6 +406,29 @@ class TargetWeightLoader:
                         ),
                     )
         return prepared_bytes, workspace_bytes
+
+    def estimate_materialized_bytes(
+        self, plan: TargetLoadPlan, *, dtype: torch.dtype
+    ) -> int:
+        """Return the bytes installed after CPU materialization."""
+        prepared_bytes = 0
+        for groups, sources in (
+            (plan.parameter_groups, plan.parameter_sources),
+            (plan.buffer_groups, plan.buffer_sources),
+        ):
+            for tensor, _aliases in groups:
+                source_name = sources[id(tensor)]
+                metadata = self.source.metadata(source_name)
+                output_dtype = self._resolved_dtype(
+                    source_name, metadata, dtype, tensor.dtype
+                )
+                output_elements = 1
+                for dimension in self.materializer.logical_shape(
+                    source_name, metadata
+                ):
+                    output_elements *= dimension
+                prepared_bytes += output_elements * output_dtype.itemsize
+        return prepared_bytes
 
     @staticmethod
     def _metadata_nbytes(metadata) -> int:
@@ -679,9 +727,11 @@ class TargetWeightLoader:
         *,
         parameters: bool,
         allow_missing: bool = False,
+        alias_cache: dict[bool, dict[int, list[str]]] | None = None,
     ) -> dict[int, str]:
         resolved = {}
-        global_aliases = None
+        if alias_cache is None:
+            alias_cache = {}
         for tensor, aliases in groups:
             candidates = [_join_name(target_name, alias) for alias in aliases]
             candidates.extend(
@@ -694,11 +744,11 @@ class TargetWeightLoader:
                 name for name in candidates if name in self._source_names
             ]
             if not matches:
-                if global_aliases is None:
-                    global_aliases = self._global_tensor_aliases(
+                if parameters not in alias_cache:
+                    alias_cache[parameters] = self._global_tensor_aliases(
                         parameters=parameters
                     )
-                candidates.extend(global_aliases.get(id(tensor), ()))
+                candidates.extend(alias_cache[parameters].get(id(tensor), ()))
                 candidates = list(dict.fromkeys(candidates))
                 matches = [
                     name for name in candidates if name in self._source_names
@@ -885,7 +935,7 @@ class TargetWeightLoader:
         installed = []
         for original, aliases in groups:
             parameter = nn.Parameter(
-                values[sources[id(original)]], requires_grad=original.requires_grad
+                values[sources[id(original)]], requires_grad=False
             )
             for alias in aliases:
                 owner, name = _owner_and_name(target, alias)
@@ -893,7 +943,7 @@ class TargetWeightLoader:
             installed.append(
                 (
                     aliases,
-                    original.requires_grad,
+                    False,
                     original.dtype,
                     tuple(original.shape),
                 )

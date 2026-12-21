@@ -13,6 +13,7 @@ from llmcompressor.streaming import (
     SubgraphWeightSession,
     build_meta_model,
 )
+from llmcompressor.streaming.loading import SubgraphLoadPlan
 
 
 class Block(nn.Module):
@@ -31,6 +32,13 @@ class SessionModel(nn.Module):
         self.embed = nn.Embedding(8, 4)
         self.layers = nn.ModuleList([Block(), Block()])
         self.final_norm = nn.LayerNorm(4)
+
+
+class NestedParameterModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.backbone = Block()
+        self.backbone.image_start = nn.Parameter(torch.randn(4))
 
 
 class RuntimeBufferOnlyBlock(nn.Module):
@@ -65,6 +73,27 @@ class ModuleArgumentModel(nn.Module):
         self.embed = nn.Embedding(8, 4)
         self.consumer = EmbeddingConsumer()
         self.unused = nn.Linear(4, 4)
+
+
+def test_materialized_estimate_excludes_decode_workspace_and_does_not_read(
+    tmp_path, monkeypatch
+):
+    reference = SessionModel()
+    checkpoint = checkpoint_for(reference, tmp_path)
+    source = SafetensorsWeightSource(checkpoint)
+    session = SubgraphWeightSession(build_meta_model(SessionModel), source)
+    plan = session.plan(subgraph_for("layers.0"))
+
+    def unexpected_read(*_args, **_kwargs):
+        raise AssertionError("estimating bytes must not read checkpoint tensors")
+
+    monkeypatch.setattr(source, "load_tensors_cpu", unexpected_read)
+    monkeypatch.setattr(source, "iter_tensor_groups_cpu", unexpected_read)
+    actual = session.estimate_materialized_bytes(plan, dtype=torch.float32)
+    expected = sum(value.nbytes for value in reference.layers[0].state_dict().values())
+
+    assert actual == expected
+    assert session.estimate_preparation(plan, dtype=torch.float32) > actual
 
 
 def test_loads_module_get_attr_passed_to_target(tmp_path):
@@ -106,6 +135,32 @@ def test_ignores_container_module_get_attr_working_set(tmp_path):
     subgraph = Subgraph(graph, {"value"}, set())
 
     assert session.working_set(subgraph) == ()
+
+
+def test_nested_get_attr_loads_only_direct_parameter_and_target(tmp_path):
+    reference = NestedParameterModel()
+    checkpoint = tmp_path / "model.safetensors"
+    save_file(reference.state_dict(), checkpoint)
+    model = build_meta_model(NestedParameterModel)
+    session = SubgraphWeightSession(model, SafetensorsWeightSource(checkpoint))
+
+    graph = Graph()
+    value = graph.placeholder("value")
+    image_start = graph.get_attr("backbone.image_start")
+    value = graph.call_module("backbone.proj", (value,))
+    value = graph.call_function(torch.add, (value, image_start))
+    graph.output({"value": value})
+    subgraph = Subgraph(graph, {"value"}, {"value"})
+
+    plan = session.plan(subgraph)
+    assert [target.name for target in plan.targets] == [
+        "backbone.proj",
+        "backbone",
+    ]
+    with session.loaded_plan(plan, device="cpu", dtype=torch.float32):
+        assert not model.backbone.proj.weight.is_meta
+        assert not model.backbone.image_start.is_meta
+        assert model.backbone.norm.weight.is_meta
 
 
 class SharedRuntimeBufferBlock(nn.Module):
@@ -265,6 +320,58 @@ def test_prepares_subgraph_without_installing_it(tmp_path):
     with session.installed(prepared) as loaded:
         assert loaded.module_names == ("layers.0",)
         assert not next(model.layers[0].parameters()).is_meta
+
+    assert reservation.closed
+    assert_all_meta(model)
+
+
+@pytest.mark.parametrize("prefetched", [False, True])
+def test_prepare_many_partitions_one_cpu_preparation(tmp_path, prefetched):
+    reference = SessionModel()
+    checkpoint = checkpoint_for(reference, tmp_path)
+    model = build_meta_model(SessionModel)
+    session = SubgraphWeightSession(
+        model, SafetensorsWeightSource(checkpoint)
+    )
+    plans = (
+        session.plan(subgraph_for("layers.0")),
+        session.plan(subgraph_for("layers.1")),
+    )
+    combined = SubgraphLoadPlan(
+        ("layers.0", "layers.1"),
+        tuple(target for plan in plans for target in plan.targets),
+    )
+    required = session.estimate_preparation(combined, dtype=torch.float32)
+    reservation = HostMemoryBudget(
+        safety_reserve_bytes=0,
+        system_available=lambda: 1 << 30,
+        cgroup_available=lambda: None,
+    ).reserve("test", required)
+
+    if prefetched:
+        aggregate = session.prepare(
+            combined, dtype=torch.float32, reservation=reservation
+        )
+        prepared = aggregate.partition(plans)
+        aggregate.close()
+    else:
+        prepared = session.prepare_many(
+            plans, dtype=torch.float32, reservation=reservation
+        )
+
+    assert [value.plan.module_names for value in prepared] == [
+        ("layers.0",),
+        ("layers.1",),
+    ]
+    assert sum(value.nbytes for value in prepared) == reservation.committed_bytes
+    with session.installed(prepared[0]) as loaded:
+        assert loaded.module_names == ("layers.0",)
+        assert not model.layers[0].proj.weight.is_meta
+        assert model.layers[1].proj.weight.is_meta
+    assert not reservation.closed
+    with session.installed(prepared[1]) as loaded:
+        assert loaded.module_names == ("layers.1",)
+        assert not model.layers[1].proj.weight.is_meta
 
     assert reservation.closed
     assert_all_meta(model)

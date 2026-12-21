@@ -8,6 +8,7 @@ from functools import lru_cache
 
 import torch
 from torch import nn
+from torch.fx._symbolic_trace import is_fx_tracing
 from torch.nn import functional as F
 from transformers import PreTrainedModel
 from transformers.generation import GenerationMixin
@@ -15,12 +16,27 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from llmcompressor.modeling.deepseekv4.kernels import hc_split, sparse_attention
 from llmcompressor.modeling.deepseekv4.model import RMSNorm, precompute_freqs_cis
+from llmcompressor.modeling.moe.routing import (
+    group_expert_routes,
+    select_expert_routes,
+)
 
 from .cache import DeepseekV41Cache
 from .config import DeepseekV41Config, ModelConfig
 from .engram import Engram, EngramEmbedding, EngramHash
 from .quantization import Linear
 from .vision import Aligner, Vision
+
+torch.fx.wrap("group_expert_routes")
+torch.fx.wrap("select_expert_routes")
+
+
+def _is_streaming_trace() -> bool:
+    """Detect both FX symbolic tracing and the Transformers HF tracer."""
+    compiler_is_compiling = getattr(torch.compiler, "is_compiling", None)
+    return is_fx_tracing() or (
+        callable(compiler_is_compiling) and compiler_is_compiling()
+    )
 
 
 @lru_cache(maxsize=8)
@@ -232,6 +248,8 @@ class Indexer(nn.Module):
 
 
 class Attention(nn.Module):
+    _streaming_attention_boundary = True
+
     # The shared full-position table stays on CPU during streaming. Forward
     # transfers only the positions needed by the current chunk/token.
     _streaming_cpu_buffers = ("freqs_cis",)
@@ -334,7 +352,13 @@ class Attention(nn.Module):
                 latent, compressed_mask = self.compressor(x, mask)
             if self.indexer is not None:
                 index_k, topk, candidates = self.indexer(
-                    x, qr, latent, index_k, candidates, freqs, compressed_mask
+                    x,
+                    qr,
+                    latent,
+                    index_k,
+                    candidates,
+                    freqs,
+                    compressed_mask,
                 )
             if latent is not None:
                 compressed = _rotate_tail(
@@ -489,6 +513,8 @@ class DeepseekV41MoE(nn.Module):
         x = x.reshape(-1, self.dim)
         mask = None if image_mask is None else image_mask.flatten()
         weights, indices = self.gate(x, mask)
+        if _is_streaming_trace():
+            return self._forward_traceable(x, shape, weights, indices)
         output = torch.zeros_like(x, dtype=torch.float32)
         flat_indices = indices.flatten()
         # One stable grouping avoids a device/host synchronization from nonzero
@@ -534,6 +560,33 @@ class DeepseekV41MoE(nn.Module):
             else:
                 values = expert(x.index_select(0, expert_rows), expert_weights)
                 output.index_add_(0, expert_rows, values.float())
+        return (output + self.shared_experts(x)).to(x.dtype).reshape(shape)
+
+    def _forward_traceable(
+        self,
+        x: torch.Tensor,
+        shape: torch.Size,
+        weights: torch.Tensor,
+        indices: torch.Tensor,
+    ) -> torch.Tensor:
+        """Keep every routed expert visible to the sequential FX tracer.
+
+        Wrapped routing helpers keep stable segments and host offsets in the
+        FX graph. A fixed loop exposes each expert independently without
+        repeating a data-dependent nonzero operation for every expert.
+        """
+        output = torch.zeros_like(x, dtype=torch.float32)
+        grouped = group_expert_routes(weights, indices, self.n_routed_experts)
+        for expert_id, expert in enumerate(self.experts):
+            rows, expert_weights = select_expert_routes(grouped, expert_id)
+            if self.calibrate_all_experts:
+                all_weights = x.new_ones(
+                    (x.shape[0], 1), dtype=weights.dtype
+                ).index_copy(0, rows, expert_weights)
+                values = expert(x, all_weights).index_select(0, rows)
+            else:
+                values = expert(x.index_select(0, rows), expert_weights)
+            output = output.index_add_(0, rows, values.float())
         return (output + self.shared_experts(x)).to(x.dtype).reshape(shape)
 
 
@@ -625,17 +678,22 @@ class DeepseekV41Block(nn.Module):
             valid = mask & ~image_mask
             x = self.engram(x, hashes[:, :, self.engram.hash_index], valid)
         current = x.mean(2) if any(self._target_flags) else None
-        targets = tuple(
-            current if flag else previous
-            for flag, previous in zip(self._target_flags, targets)
-        )
+        updated_targets = []
+        for index, previous in enumerate(targets):
+            updated_targets.append(
+                current if self._target_flags[index] else previous
+            )
+        targets = tuple(updated_targets)
         attn_pre, attn_post, attn_comb = self.mixes(x, "attn")
         attn_input = self.attn_norm(self.pre(x, pre_mix))
-        value, shared = (
-            self.attn(attn_input, mask, shared)
-            if cache is None
-            else self.attn(attn_input, mask, shared, cache=cache, start_pos=start_pos)
-        )
+        if _is_streaming_trace():
+            value, shared = self.attn(attn_input, mask, shared)
+        elif cache is None:
+            value, shared = self.attn(attn_input, mask, shared)
+        else:
+            value, shared = self.attn(
+                attn_input, mask, shared, cache=cache, start_pos=start_pos
+            )
         x = self.post(value, x, attn_post, attn_comb)
         ffn_pre, ffn_post, ffn_comb = self.mixes(x, "ffn")
         value = self.ffn(self.ffn_norm(self.pre(x, attn_pre)), image_mask)

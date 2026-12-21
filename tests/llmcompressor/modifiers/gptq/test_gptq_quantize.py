@@ -8,7 +8,11 @@ from compressed_tensors.quantization import (
 
 from llmcompressor.modifiers.gptq import GPTQModifier
 from llmcompressor.modifiers.gptq.gptq_quantize import quantize_weight
-from llmcompressor.modifiers.gptq.helpers import make_empty_hessian
+from llmcompressor.modifiers.gptq.helpers import (
+    apply_activation_ordering,
+    assign_batches,
+    make_empty_hessian,
+)
 from llmcompressor.modifiers.quantization.calibration import (
     initialize_observer,
     observe,
@@ -390,6 +394,7 @@ def _make_spd_hessian(in_features, device, seed):
     ],
 )
 @pytest.mark.parametrize("actorder", [None, ActivationOrdering.WEIGHT])
+@pytest.mark.parametrize("device", ["cuda", "xpu"])
 @requires_gpu
 @torch.no_grad()
 def test_fused_gptq_kernel_matches_eager(
@@ -397,18 +402,23 @@ def test_fused_gptq_kernel_matches_eager(
     expected_scale_dtype,
     has_global_scale,
     actorder,
+    device,
     monkeypatch,
 ):
     """The fused Triton block update must match the eager column loop."""
+    device_module = getattr(torch, device, None)
+    if device_module is None or not device_module.is_available():
+        pytest.skip(f"{device} is not available")
+
     if actorder is not None:
         quant_args.actorder = actorder
 
-    hessian = _make_spd_hessian(64, "cuda", seed=1)
+    hessian = _make_spd_hessian(64, device, seed=1)
 
     monkeypatch.setenv("LLMCOMPRESSOR_DISABLE_GPTQ_TRITON", "1")
     loss_eager, q_eager, rtn_eager = _quantize_module(
         _make_observed_linear(
-            64, 48, quant_args, seed=0, device="cuda", dtype=torch.bfloat16
+            64, 48, quant_args, seed=0, device=device, dtype=torch.bfloat16
         ),
         quant_args,
         hessian.clone(),
@@ -416,7 +426,7 @@ def test_fused_gptq_kernel_matches_eager(
     monkeypatch.delenv("LLMCOMPRESSOR_DISABLE_GPTQ_TRITON")
     loss_fused, q_fused, rtn_fused = _quantize_module(
         _make_observed_linear(
-            64, 48, quant_args, seed=0, device="cuda", dtype=torch.bfloat16
+            64, 48, quant_args, seed=0, device=device, dtype=torch.bfloat16
         ),
         quant_args,
         hessian.clone(),
@@ -481,7 +491,7 @@ def test_quantize_weight_batch_close_to_single(
     quant_args, actorder, backend, monkeypatch
 ):
     """Batched GPTQ should remain close to per-module solves for both backends."""
-    device = "cuda"
+    device = torch.accelerator.current_accelerator().type
     if backend == "eager":
         monkeypatch.setenv("LLMCOMPRESSOR_DISABLE_GPTQ_TRITON", "1")
     if actorder is not None:
@@ -533,12 +543,50 @@ def test_quantize_weight_batch_close_to_single(
         ), f"module {idx} loss mismatch"
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@torch.no_grad()
+def test_quantize_weight_error_propagation_chunking_matches(monkeypatch):
+    import llmcompressor.modifiers.gptq.gptq_quantize as gptq_quantize
+
+    quant_args = QuantizationArgs(
+        num_bits=4,
+        symmetric=True,
+        strategy="group",
+        group_size=16,
+    )
+
+    def run(chunk):
+        module = _make_observed_linear(64, 48, quant_args, seed=7)
+        hessian = _make_spd_hessian(64, "cpu", 101)
+        weights, hessians, scales, zero_points, global_scales = (
+            _quantization_inputs([module], [hessian])
+        )
+        monkeypatch.setattr(
+            gptq_quantize, "_ERROR_PROPAGATION_CHUNK", chunk
+        )
+        return quantize_weight(
+            weights=weights,
+            hessians=hessians,
+            scale=scales,
+            zero_point=zero_points,
+            global_scale=global_scales,
+            quant_args=quant_args,
+        )
+
+    expected_weights, expected_losses, expected_rtn = run(128)
+    actual_weights, actual_losses, actual_rtn = run(4)
+
+    torch.testing.assert_close(actual_weights, expected_weights, rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(actual_losses, expected_losses, rtol=1e-4, atol=1e-5)
+    assert torch.equal(actual_rtn, expected_rtn)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda", "xpu"])
 @torch.no_grad()
 def test_quantize_weight_batch_singular_hessian_uses_rtn(device):
     """A singular hessian in one batch slice falls back to RTN for that slice."""
-    if device == "cuda" and not torch.accelerator.is_available():
-        pytest.skip("requires CUDA")
+    device_module = getattr(torch, device, None)
+    if device != "cpu" and (device_module is None or not device_module.is_available()):
+        pytest.skip(f"{device} is not available")
     quant_args = QuantizationArgs(
         num_bits=4, symmetric=True, strategy="group", group_size=16
     )
@@ -563,6 +611,68 @@ def test_quantize_weight_batch_singular_hessian_uses_rtn(device):
     )
 
     assert used_rtn_fallback.tolist() == [False, True, False]
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda", "xpu"])
+def test_activation_ordering_reuses_matrix_scratch(device, monkeypatch):
+    if device != "cpu" and not torch.get_device_module(device).is_available():
+        pytest.skip(f"{device} is not available")
+    weights = torch.arange(24, device=device, dtype=torch.float32).reshape(3, 2, 4)
+    hessians = torch.arange(48, device=device, dtype=torch.float32).reshape(3, 4, 4)
+    hessians[1] = hessians[1].flip((0, 1))
+    hessians[2] = hessians[2].roll((1, 1), (0, 1))
+    expected_perm = hessians.diagonal(dim1=-2, dim2=-1).argsort(descending=True)
+    expected_weights = torch.stack(
+        [weight[:, perm] for weight, perm in zip(weights, expected_perm)]
+    )
+    expected_hessians = torch.stack(
+        [hessian[perm][:, perm] for hessian, perm in zip(hessians, expected_perm)]
+    )
+    hessian_scratch = set()
+    original = torch.index_select
+
+    def record_select(tensor, dim, index, *, out):
+        assert tensor.ndim == out.ndim == 2
+        assert index.ndim == 1
+        if dim == -2:
+            hessian_scratch.add(out.data_ptr())
+        return original(tensor, dim, index, out=out)
+
+    monkeypatch.setattr(torch, "index_select", record_select)
+    _, _, perm = apply_activation_ordering(weights, hessians, ActivationOrdering.WEIGHT)
+
+    assert len(hessian_scratch) == 1
+    torch.testing.assert_close(weights, expected_weights, rtol=0, atol=0)
+    torch.testing.assert_close(hessians, expected_hessians, rtol=0, atol=0)
+    torch.testing.assert_close(perm, expected_perm)
+
+
+@torch.no_grad()
+def test_quantize_weight_consumes_only_disposable_stacks():
+    quant_args = QuantizationArgs(
+        num_bits=4, strategy="group", group_size=2, actorder=ActivationOrdering.WEIGHT
+    )
+    modules = [_make_observed_linear(8, 4, quant_args, seed=seed) for seed in range(3)]
+    weights, hessians, scales, zero_points, global_scales = _quantization_inputs(
+        modules, [_make_spd_hessian(8, "cpu", seed=seed) for seed in range(3)]
+    )
+    original_weights, original_hessians = weights.clone(), hessians.clone()
+    kwargs = {
+        "scale": scales,
+        "zero_point": zero_points,
+        "global_scale": global_scales,
+        "quant_args": quant_args,
+        "blocksize": 4,
+    }
+    expected = quantize_weight(weights, hessians, **kwargs)
+    torch.testing.assert_close(weights, original_weights, rtol=0, atol=0)
+    torch.testing.assert_close(hessians, original_hessians, rtol=0, atol=0)
+
+    actual = quantize_weight(weights, hessians, consume_inputs=True, **kwargs)
+
+    assert actual[0].data_ptr() == weights.data_ptr()
+    assert not torch.equal(hessians, original_hessians)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @torch.no_grad()
@@ -623,3 +733,37 @@ def test_compress_module_list_batches_same_shape(tmp_path):
         assert torch.allclose(m_single.weight_scale, m_batched.weight_scale)
         # quantized weights were written back through update_offload_parameter
         assert torch.allclose(m_single.weight, m_batched.weight, rtol=1e-4, atol=1e-5)
+
+
+def test_compress_module_list_respects_streaming_batch_cap():
+    quant_args = QuantizationArgs(
+        num_bits=4, symmetric=True, strategy="group", group_size=16
+    )
+    modules = [
+        _make_observed_linear(64, 48, quant_args, seed=seed)
+        for seed in range(6)
+    ]
+    modifier = GPTQModifier()
+    modifier._module_names = {
+        module: f"model.layers.0.experts.{index}"
+        for index, module in enumerate(modules)
+    }
+    modifier._hessians = {
+        module: _make_spd_hessian(
+            module.weight.shape[1], module.weight.device, seed=index
+        )
+        for index, module in enumerate(modules)
+    }
+    modifier._num_samples = {
+        module: torch.tensor(1.0) for module in modules
+    }
+    modifier.batched_quantization = "auto"
+
+    batches = assign_batches(
+        modules,
+        modifier.batched_quantization,
+        modifier.block_size,
+        batch_size_cap=2,
+    )
+
+    assert [len(batch) for batch in batches] == [2, 2, 2]

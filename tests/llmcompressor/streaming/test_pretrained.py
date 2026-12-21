@@ -15,8 +15,14 @@ from transformers import (
     Qwen3ForCausalLM,
 )
 
+from llmcompressor.modeling.deepseekv41 import (
+    DeepseekV41NativeForCausalLM,
+)
+from llmcompressor.modeling.deepseekv41 import (
+    ModelConfig as DeepseekV41ModelConfig,
+)
 from llmcompressor.modifiers.quantization import QuantizationModifier
-from llmcompressor.modifiers.transform.imatrix import IMatrixGatherer
+from llmcompressor.pipelines.sequential.helpers import trace_graph
 from llmcompressor.recipe import Recipe
 from llmcompressor.streaming import (
     DeepSeekV4WeightMaterializer,
@@ -24,6 +30,7 @@ from llmcompressor.streaming import (
 )
 from llmcompressor.streaming.pretrained import (
     _cleanup_successful_work_dir,
+    _has_expert_collection,
     _quantized_sequential_targets,
     _recipe_quantizer,
 )
@@ -43,6 +50,20 @@ class _DecoderLayer(torch.nn.Module):
         self.proj = torch.nn.Linear(2, 2)
 
 
+class _Attention(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.q_proj = torch.nn.Linear(2, 2)
+        self.k_proj = torch.nn.Linear(2, 2)
+
+
+class _AttentionDecoderLayer(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.attention = _Attention()
+        self.mlp = torch.nn.Linear(2, 2)
+
+
 class _MultimodalModel(torch.nn.Module):
     _no_split_modules = ["_VisionBlock", "_DecoderLayer", "Linear"]
 
@@ -50,6 +71,99 @@ class _MultimodalModel(torch.nn.Module):
         super().__init__()
         self.vision_tower = torch.nn.ModuleList([_VisionBlock()])
         self.layers = torch.nn.ModuleList([_DecoderLayer(), _DecoderLayer()])
+
+
+class _AttentionModel(torch.nn.Module):
+    _no_split_modules = ["_AttentionDecoderLayer"]
+
+    def __init__(self):
+        super().__init__()
+        self.layers = torch.nn.ModuleList([_AttentionDecoderLayer()])
+
+
+class _ExpertModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.experts = torch.nn.ModuleList([_DecoderLayer(), _DecoderLayer()])
+
+
+class _ExpertBlock(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.w1 = torch.nn.Linear(2, 2)
+        self.w2 = torch.nn.Linear(2, 2)
+        self.w3 = torch.nn.Linear(2, 2)
+
+
+class _ExpertOwnerModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layers = torch.nn.ModuleList(
+            [
+                torch.nn.ModuleDict(
+                    {
+                        "experts": torch.nn.ModuleList(
+                            [_ExpertBlock(), _ExpertBlock()]
+                        ),
+                        "shared_experts": _ExpertBlock(),
+                    }
+                )
+            ]
+        )
+
+
+def _tiny_deepseek_v41_config():
+    return DeepseekV41ModelConfig(
+        text_config=dict(
+            vocab_size=32,
+            hidden_size=32,
+            moe_intermediate_size=32,
+            num_hidden_layers=2,
+            num_nextn_predict_layers=1,
+            num_attention_heads=2,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            q_lora_rank=32,
+            head_dim=32,
+            qk_rope_head_dim=8,
+            o_groups=2,
+            o_lora_rank=16,
+            sliding_window=4,
+            max_position_embeddings=64,
+            max_seq_len=64,
+            index_n_heads=2,
+            index_head_dim=32,
+            index_topk=2,
+            hc_mult=2,
+            compress_ratios=[0, 2, 0],
+            kv_source_layer_ids=[1],
+            index_source_layer_ids=[1],
+            candidate_source_layer_id=1,
+            candidate_topk_blocks=2,
+            candidate_block_size=2,
+            engram_layer_ids=[],
+            engram_num_embeddings=[],
+            engram_vocab_size=5,
+            engram_n_heads=1,
+            engram_head_dim=32,
+            engram_max_ngram_size=2,
+            engram_compressed_vocab_size=32,
+            dspark_block_size=3,
+            dspark_noise_token_id=31,
+            dspark_target_layer_ids=[1],
+            dspark_markov_rank=8,
+            dspark_n_routed_experts=2,
+            dspark_num_experts_per_tok=1,
+        ),
+        vision_config=dict(
+            num_hidden_layers=0,
+            hidden_size=32,
+            num_attention_heads=2,
+            intermediate_size=32,
+            patch_size=2,
+            downsample_ratio=2,
+        ),
+    )
 
 
 def _write_raw_deepseek_v4_checkpoint(checkpoint, *, omit_names=()):
@@ -191,11 +305,15 @@ def _tiny_deepseek_v4_dspark_config():
     )
 
 
-def test_pretrained_explains_autoround_output_adapter_requirement():
-    from llmcompressor.modifiers.autoround import AutoRoundModifier
-
-    recipe = Recipe.from_modifiers(AutoRoundModifier(scheme="W4A16"))
-    with pytest.raises(ValueError, match="dedicated streaming output adapter"):
+def test_pretrained_autoround_requires_explicit_pipeline_ownership():
+    autoround = pytest.importorskip("llmcompressor.modifiers.autoround")
+    modifier = autoround.AutoRoundModifier(
+        scheme="W4A16", enable_torch_compile=False
+    )
+    recipe = Recipe.from_modifiers(modifier)
+    assert _recipe_quantizer(recipe) is modifier
+    modifier.device_ids = "0,1"
+    with pytest.raises(ValueError, match="placement belongs to the pipeline"):
         _recipe_quantizer(recipe)
 
 
@@ -210,6 +328,21 @@ def test_sequential_targets_only_cover_quantized_model_branches():
         "layers.0",
         "layers.1",
     )
+
+
+def test_sequential_target_coverage_respects_module_path_segments():
+    model = _MultimodalModel()
+    model.layers.extend(_DecoderLayer() for _ in range(9))
+    schemes = {"layers.1.proj": Mock(), "layers.10.proj": Mock()}
+
+    assert _quantized_sequential_targets(
+        model,
+        schemes,
+        sequential_targets=["layers.1", "layers.1.proj", "layers.10.proj"],
+    ) == ("layers.1", "layers.10.proj")
+
+    with pytest.raises(ValueError, match=r"\['layers\.10\.proj'\]"):
+        _quantized_sequential_targets(model, schemes, sequential_targets=["layers.1"])
 
 
 def test_sequential_targets_include_registered_glm5_mtp_layer():
@@ -235,6 +368,137 @@ def test_sequential_targets_include_registered_glm5_mtp_layer():
         "layers.1",
         "layers.2",
     )
+
+
+def test_gptq_targets_split_quantized_modules_within_decoder():
+    model = _MultimodalModel()
+    schemes = {
+        "layers.0.proj": Mock(),
+        "layers.1.proj": Mock(),
+    }
+
+    assert _quantized_sequential_targets(
+        model, schemes, sequential_targets="Linear"
+    ) == (
+        "layers.0.proj",
+        "layers.1.proj",
+    )
+
+
+def test_gptq_targets_group_moe_modules_by_expert_owner():
+    model = _ExpertOwnerModel()
+    schemes = {
+        "layers.0.experts.0.w1": Mock(),
+        "layers.0.experts.0.w2": Mock(),
+        "layers.0.experts.0.w3": Mock(),
+        "layers.0.experts.1.w1": Mock(),
+        "layers.0.experts.1.w2": Mock(),
+        "layers.0.experts.1.w3": Mock(),
+        "layers.0.shared_experts.w1": Mock(),
+        "layers.0.shared_experts.w2": Mock(),
+        "layers.0.shared_experts.w3": Mock(),
+    }
+
+    assert _quantized_sequential_targets(
+        model,
+        schemes,
+        sequential_targets="Linear",
+        group_moe_experts=True,
+    ) == (
+        "layers.0.experts.0",
+        "layers.0.experts.1",
+        "layers.0.shared_experts",
+    )
+
+
+def test_gptq_targets_promote_attention_leaf():
+    model = _AttentionModel()
+    schemes = {
+        "layers.0.attention.q_proj": Mock(),
+        "layers.0.mlp": Mock(),
+    }
+
+    assert _quantized_sequential_targets(
+        model, schemes, sequential_targets="Linear"
+    ) == (
+        "layers.0.attention",
+        "layers.0.mlp",
+    )
+
+
+def test_gptq_targets_promote_deepseek_v41_dspark_attention_leaf():
+    model = DeepseekV41NativeForCausalLM(_tiny_deepseek_v41_config())
+    layer = model.model.layers[0]
+    schemes = {
+        "model.layers.0.attn.wq_a": Mock(),
+        "model.layers.0.ffn.experts.0.w1": Mock(),
+        "model.layers.0.ffn.experts.0.w2": Mock(),
+        "model.layers.0.ffn.experts.0.w3": Mock(),
+        "model.layers.0.ffn.experts.1.w1": Mock(),
+        "model.layers.0.ffn.experts.1.w2": Mock(),
+        "model.layers.0.ffn.experts.1.w3": Mock(),
+        "model.mtp.0.attn.wq_a": Mock(),
+        "model.mtp.0.ffn.experts.0.w1": Mock(),
+        "model.mtp.0.ffn.experts.0.w2": Mock(),
+        "model.mtp.0.ffn.experts.0.w3": Mock(),
+        "model.mtp.0.ffn.experts.1.w1": Mock(),
+        "model.mtp.0.ffn.experts.1.w2": Mock(),
+        "model.mtp.0.ffn.experts.1.w3": Mock(),
+    }
+
+    targets = _quantized_sequential_targets(
+        model,
+        schemes,
+        sequential_targets="Linear",
+        group_moe_experts=True,
+    )
+
+    assert "model.layers.0.attn" in targets
+    assert "model.layers.0.ffn.experts.0" in targets
+    assert "model.mtp.0.attn" in targets
+    assert "model.mtp.0.ffn.experts.0" in targets
+    assert "model.layers.0" not in targets
+    assert layer.attn.__class__.__name__ == "Attention"
+    assert model.model.mtp[0].attn.__class__.__name__ == "DSparkAttention"
+
+
+def test_deepseek_v41_trace_keeps_all_attention_calls_visible():
+    model = DeepseekV41NativeForCausalLM(_tiny_deepseek_v41_config()).eval()
+    schemes = {
+        name: Mock()
+        for name, module in model.named_modules()
+        if isinstance(module, torch.nn.Linear)
+    }
+    targets = _quantized_sequential_targets(
+        model,
+        schemes,
+        sequential_targets="Linear",
+        group_moe_experts=True,
+    )
+    graph, _ = trace_graph(
+        model,
+        {
+            "input_ids": torch.ones(1, 4, dtype=torch.long),
+            "attention_mask": torch.ones(1, 4, dtype=torch.bool),
+        },
+        list(targets),
+        [],
+    )
+
+    attention_calls = {
+        str(node.target)
+        for node in graph.graph.nodes
+        if node.op == "call_module" and str(node.target).endswith(".attn")
+    }
+
+    assert {"model.layers.0.attn", "model.layers.1.attn", "model.mtp.0.attn"} <= (
+        attention_calls
+    )
+
+
+def test_expert_collection_detection_is_model_agnostic():
+    assert not _has_expert_collection(_MultimodalModel())
+    assert _has_expert_collection(_ExpertModel())
 
 
 def test_successful_work_cleanup_preserves_unknown_files(tmp_path):
@@ -292,7 +556,6 @@ def test_qwen3_pretrained_mode_hides_boundary_construction(tmp_path, monkeypatch
         dataset=dataset,
         dataset_fingerprint="a" * 64,
         recipe=[
-            IMatrixGatherer(ignore=["lm_head"]),
             QuantizationModifier(
                 scheme="W8A8",
                 targets=["Linear"],
@@ -362,7 +625,6 @@ def test_pretrained_boundary_tracing_is_not_model_specific(
         dataset=dataset,
         dataset_fingerprint="b" * 64,
         recipe=[
-            IMatrixGatherer(ignore=["lm_head"]),
             QuantizationModifier(
                 scheme="W8A8",
                 targets=["Linear"],
@@ -418,7 +680,6 @@ def test_deepseek_v4_preserves_input_ids_and_collects_all_experts(
             dataset=dataset,
             dataset_fingerprint="c" * 64,
             recipe=[
-                IMatrixGatherer(ignore=["model.lm_head"]),
                 QuantizationModifier(
                     scheme="W8A8",
                     targets=["Linear"],
@@ -444,16 +705,10 @@ def test_deepseek_v4_preserves_input_ids_and_collects_all_experts(
     }
 
     assert (output / "FINALIZED").is_file()
-    assert not list(
-        (tmp_path / "work" / "artifacts" / "statistics").glob(
-            "target-*"
-        )
-    )
+    assert not (tmp_path / "work").exists()
     if checkpoint_progress:
-        assert (tmp_path / "work" / "staging").is_dir()
         assert list(output.glob("*.safetensors"))
     else:
-        assert not (tmp_path / "work" / "staging").exists()
         for index in range(2):
             assert (
                 output / f"model-subgraph-{index:05d}.safetensors"
@@ -518,7 +773,6 @@ def test_deepseek_v4_missing_mtp_norms_fail_before_calibration(tmp_path):
             dataset=dataset,
             dataset_fingerprint="m" * 64,
             recipe=[
-                IMatrixGatherer(ignore=["model.lm_head"]),
                 QuantizationModifier(
                     scheme="W8A8",
                     targets=["Linear"],
@@ -642,7 +896,6 @@ def test_deepseek_v4_0731_dspark_streaming_checkpoint_contract(tmp_path):
             dataset=dataset,
             dataset_fingerprint="d" * 64,
             recipe=[
-                IMatrixGatherer(ignore=ignored),
                 QuantizationModifier(
                     scheme="W8A8",
                     targets=["Linear"],

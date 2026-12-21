@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Mapping, TypeVar
 
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
 
 _T = TypeVar("_T")
 
@@ -29,9 +29,7 @@ def fingerprint_json(value: Any) -> str:
 
 
 def _require_sha256(value: str, field_name: str) -> None:
-    invalid_character = any(
-        character not in "0123456789abcdef" for character in value
-    )
+    invalid_character = any(character not in "0123456789abcdef" for character in value)
     if len(value) != 64 or invalid_character:
         raise ValueError(f"{field_name} must be a lowercase SHA-256 digest")
 
@@ -145,6 +143,90 @@ class SoftwareInfo:
 
 
 @dataclass(frozen=True)
+class ExecutionInfo:
+    """Execution semantics that affect propagation and recovery."""
+
+    propagation_mode: str = "sequential-compatible"
+    boundary_schema: int = 1
+    implementation: str = "streaming-subgraph-v1"
+    modifier_contract_sha256: str = ""
+    execution_graph_sha256: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.propagation_mode:
+            raise ValueError("propagation_mode cannot be empty")
+        if self.boundary_schema <= 0:
+            raise ValueError("boundary_schema must be positive")
+        if not self.implementation:
+            raise ValueError("implementation cannot be empty")
+        if self.modifier_contract_sha256:
+            _require_sha256(
+                self.modifier_contract_sha256,
+                "modifier_contract_sha256",
+            )
+        if self.execution_graph_sha256:
+            _require_sha256(
+                self.execution_graph_sha256,
+                "execution_graph_sha256",
+            )
+
+
+@dataclass(frozen=True)
+class ParallelInfo:
+    """Serializable topology and placement identity."""
+
+    context: tuple[tuple[str, int], ...] = ()
+    placement_fingerprint: str = ""
+    backend: str = "single-device"
+    devices: tuple[str, ...] = ()
+    target_groups: tuple[tuple[int, ...], ...] = ()
+    expert_owners: tuple[tuple[str, int], ...] = ()
+    token_budget_policy: str = ""
+    token_budget: str | int = "auto"
+
+    @classmethod
+    def from_context(
+        cls,
+        context: Mapping[str, int],
+        *,
+        placement_fingerprint: str = "",
+        backend: str = "single-device",
+        devices: tuple[str, ...] = (),
+        target_groups: tuple[tuple[int, ...], ...] = (),
+        expert_owners: tuple[tuple[str, int], ...] = (),
+        token_budget_policy: str = "",
+        token_budget: str | int = "auto",
+    ) -> ParallelInfo:
+        return cls(
+            context=tuple(
+                sorted((str(name), int(value)) for name, value in context.items())
+            ),
+            placement_fingerprint=placement_fingerprint,
+            backend=backend,
+            devices=devices,
+            target_groups=target_groups,
+            expert_owners=expert_owners,
+            token_budget_policy=token_budget_policy,
+            token_budget=token_budget,
+        )
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> ParallelInfo:
+        data = dict(value)
+        data["context"] = tuple(
+            (str(name), int(number)) for name, number in data.get("context", ())
+        )
+        data["devices"] = tuple(data.get("devices", ()))
+        data["target_groups"] = tuple(
+            tuple(group) for group in data.get("target_groups", ())
+        )
+        data["expert_owners"] = tuple(
+            (str(name), int(owner)) for name, owner in data.get("expert_owners", ())
+        )
+        return _from_mapping(cls, data)
+
+
+@dataclass(frozen=True)
 class StreamingRunManifest:
     source: SourceCheckpointInfo
     recipe: RecipeInfo
@@ -152,6 +234,8 @@ class StreamingRunManifest:
     sequential: SequentialInfo
     materializer: MaterializerInfo
     software: SoftwareInfo
+    execution: ExecutionInfo = field(default_factory=ExecutionInfo)
+    parallel: ParallelInfo = field(default_factory=ParallelInfo)
     schema_version: int = CURRENT_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -161,9 +245,7 @@ class StreamingRunManifest:
                 f"{self.schema_version!r}; expected {CURRENT_SCHEMA_VERSION}"
             )
         _require_sha256(self.recipe.normalized_sha256, "recipe.normalized_sha256")
-        _require_sha256(
-            self.materializer.config_sha256, "materializer.config_sha256"
-        )
+        _require_sha256(self.materializer.config_sha256, "materializer.config_sha256")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -172,7 +254,16 @@ class StreamingRunManifest:
     def from_dict(cls, value: Mapping[str, Any]) -> StreamingRunManifest:
         expected_fields = {field.name for field in fields(cls)}
         unknown = set(value) - expected_fields
-        missing = expected_fields - set(value)
+        required_fields = {
+            "source",
+            "recipe",
+            "calibration",
+            "sequential",
+            "materializer",
+            "software",
+            "schema_version",
+        }
+        missing = required_fields - set(value)
         if unknown:
             raise ValueError(
                 f"Unexpected fields for StreamingRunManifest: {sorted(unknown)}"
@@ -195,6 +286,8 @@ class StreamingRunManifest:
             sequential=SequentialInfo.from_dict(value["sequential"]),
             materializer=_from_mapping(MaterializerInfo, value["materializer"]),
             software=SoftwareInfo.from_dict(value["software"]),
+            execution=_from_mapping(ExecutionInfo, value.get("execution", {})),
+            parallel=ParallelInfo.from_dict(value.get("parallel", {})),
             schema_version=schema_version,
         )
 

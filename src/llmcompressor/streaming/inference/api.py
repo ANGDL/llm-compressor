@@ -33,6 +33,7 @@ from llmcompressor.streaming.materialization import (
     apply_transformers_weight_conversions,
 )
 
+from .prefetch import InferencePrefetcher
 from .quantization import install_activation_qdq, resolve_schemes
 from .weights import StreamingWeights
 
@@ -53,13 +54,16 @@ class _ModuleWeightGroup(ModelHook):
     ambiguity and keeps derived-buffer movement at the owning child.
     """
 
-    def __init__(self, hooks, device):
+    def __init__(self, hooks, device, before_forward=None):
         self.hooks = hooks
         self.device = device
+        self.before_forward = before_forward
 
     def pre_forward(self, _module, *args, **kwargs):
         for child, hook in self.hooks:
             hook.pre_forward(child)
+        if self.before_forward is not None:
+            self.before_forward()
         return send_to_device(args, self.device), send_to_device(kwargs, self.device)
 
     def post_forward(self, _module, output):
@@ -68,8 +72,8 @@ class _ModuleWeightGroup(ModelHook):
         return output
 
 
-def _group_module_hooks(model, class_names, device):
-    def visit(module):
+def _group_module_hooks(model, class_names, device, before_forward=None):
+    def visit(module, prefix=""):
         if type(module).__name__ in class_names:
             hooks = []
             for child in module.modules():
@@ -79,12 +83,48 @@ def _group_module_hooks(model, class_names, device):
                 if hook is not None:
                     remove_hook_from_module(child)
                     hooks.append((child, hook))
-            add_hook_to_module(module, _ModuleWeightGroup(hooks, device), append=True)
+            callback = (
+                before_forward.get(id(module))
+                if before_forward is not None
+                else None
+            )
+            add_hook_to_module(
+                module,
+                _ModuleWeightGroup(hooks, device, before_forward=callback),
+                append=True,
+            )
             return
-        for child in module.children():
-            visit(child)
+        for name, child in module.named_children():
+            visit(child, f"{prefix}.{name}" if prefix else name)
 
     visit(model)
+
+
+def _install_prefetch(model, weights, class_names, max_bytes):
+    prefetcher = InferencePrefetcher(weights, max_bytes)
+    weights.prefetcher = prefetcher
+    callbacks = {}
+
+    def visit(module, prefix=""):
+        if isinstance(module, nn.ModuleList):
+            children = list(module.named_children())
+            for (current_name, current), (next_name, following) in zip(
+                children, children[1:]
+            ):
+                if (
+                    type(current).__name__ in class_names
+                    and type(following).__name__ in class_names
+                ):
+                    root = f"{prefix}.{next_name}."
+                    names = tuple(name for name in weights if name.startswith(root))
+                    callbacks[id(current)] = lambda names=names: prefetcher.submit(
+                        names
+                    )
+        for name, child in module.named_children():
+            visit(child, f"{prefix}.{name}" if prefix else name)
+
+    visit(model)
+    return callbacks
 
 
 def _buffer_hooks(model: nn.Module, device: torch.device) -> list:
@@ -203,6 +243,8 @@ class StreamingInference(AbstractContextManager):
             finally:
                 # Accelerate's forward wrapper does not run post_forward when
                 # the native forward raises. Clean up partially installed groups.
+                if self.weights.prefetcher is not None:
+                    self.weights.prefetcher.clear()
                 self._release_weights()
 
     def __call__(self, *args, **kwargs):
@@ -248,6 +290,17 @@ class StreamingInference(AbstractContextManager):
             "peak_weight_module": self.weight_peak[1],
             "tensor_reads": self.weights.tensor_reads,
             "materializations": self.weights.materializations,
+            "source_read_seconds": self.weights.source_read_seconds,
+            "decode_seconds": self.weights.decode_seconds,
+            "fast_path_materializations": self.weights.fast_path_materializations,
+            "generic_decode_materializations": (
+                self.weights.generic_decode_materializations
+            ),
+            "prefetch": (
+                self.weights.prefetcher.report()
+                if self.weights.prefetcher is not None
+                else None
+            ),
             "peak_estimated_preparation_bytes": self.weights.peak_preparation_bytes,
             "materializer": self.weights.materializer.identifier,
             "weights": self.weights.describe(),
@@ -257,6 +310,8 @@ class StreamingInference(AbstractContextManager):
         with self._lock:
             if self._closed:
                 return
+            if self.weights.prefetcher is not None:
+                self.weights.prefetcher.close()
             self._release_weights()
             remove_hook_from_module(self.model, recurse=True)
             for handle in self._handles:
@@ -283,6 +338,8 @@ def load_streaming_model(
     max_device_weight_bytes: int | None = None,
     max_preparation_bytes: int | None = None,
     host_memory_budget: HostMemoryBudget | None = None,
+    prefetch: bool = False,
+    max_prefetch_bytes: int | None = None,
 ) -> StreamingInference:
     """Build a local model on meta and load only the currently called modules.
 
@@ -295,6 +352,10 @@ def load_streaming_model(
     offload can be requested through ``generate(cache_implementation="offloaded")``.
     """
     checkpoint = Path(checkpoint).expanduser().resolve()
+    if max_prefetch_bytes is not None and max_prefetch_bytes <= 0:
+        raise ValueError("max_prefetch_bytes must be positive")
+    if prefetch and not preload_module_classes:
+        raise ValueError("prefetch requires explicit preload_module_classes")
     if not checkpoint.is_dir():
         raise ValueError(
             "Streaming model loading requires a local checkpoint directory"
@@ -384,7 +445,12 @@ def load_streaming_model(
         for module in model.modules():
             for hook in _execution_hooks(getattr(module, "_hf_hook", None)):
                 hook.execution_device = device
-        _group_module_hooks(model, preload_classes, device)
+        callbacks = (
+            _install_prefetch(model, weights, preload_classes, max_prefetch_bytes)
+            if prefetch
+            else None
+        )
+        _group_module_hooks(model, preload_classes, device, before_forward=callbacks)
         handles.extend(_buffer_hooks(model, device))
         generation_path = checkpoint / "generation_config.json"
         if generation_path.is_file():
@@ -392,6 +458,8 @@ def load_streaming_model(
                 checkpoint, local_files_only=True
             )
     except BaseException:
+        if weights.prefetcher is not None:
+            weights.prefetcher.close()
         remove_hook_from_module(model, recurse=True)
         for handle in handles:
             handle.remove()

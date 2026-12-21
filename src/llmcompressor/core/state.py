@@ -7,10 +7,13 @@ related to data, hardware, and model compression.
 
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from loguru import logger
+
+if TYPE_CHECKING:
+    from llmcompressor.args.dataset_arguments import DatasetArguments
 
 __all__ = ["State", "Data", "Hardware", "ModifiedState"]
 
@@ -45,7 +48,7 @@ class Hardware:
     :param device: The current device being used for training
     :type device: Optional[str]
     :param devices: List of all devices to be used for training
-    :type devices: Optional[List[str]]
+    :type devices: Optional[list[str]]
     :param rank: The rank of the current device
     :type rank: Optional[int]
     :param world_size: The total number of devices being used
@@ -92,6 +95,13 @@ class State:
     :type data: Data
     :param hardware: Hardware instance holding info about the target hardware being used
     :type hardware: Hardware
+    :param layerwise_calibration: Defer quantization observers and calibration hooks
+        until the pipeline installs each working set
+    :param dataset_args: Copy of the dataset arguments for this session. Modifiers
+        may adjust it in place during calibration (e.g. AutoRoundModifier forces
+        propagate_error=False); the calibration pipelines are run with this same
+        copy, while the arguments passed by the user are left untouched
+    :type dataset_args: Optional[DatasetArguments]
     """
 
     model: Any = None
@@ -104,7 +114,10 @@ class State:
     hardware: Hardware = field(default_factory=Hardware)
     loss_masks: list[torch.Tensor] | None = None
     current_batch_idx: int = -1
-    sequential_prefetch: bool = False
+    sequential_activations: Any = None
+    sequential_propagate_error: bool = True
+    layerwise_calibration: bool = False
+    dataset_args: "DatasetArguments | None" = None
 
     @property
     def compression_ready(self) -> bool:
@@ -117,6 +130,26 @@ class State:
         ready = self.model is not None and self.optimizer is not None
         logger.debug("Compression ready: {}", ready)
         return ready
+
+    @property
+    def has_calibration_data(self) -> bool:
+        """
+        Check if calibration data is available to the session.
+
+        :return: True if the calibration dataloader is not None and has at
+            least one sample, False otherwise
+        :rtype: bool
+        """
+        dataloader = self.data.calib
+        if dataloader is None:
+            return False
+
+        try:
+            return len(dataloader) > 0
+        except TypeError:
+            # dataloaders over unsized (iterable) datasets are assumed to
+            # contain data
+            return True
 
     def update(
         self,
@@ -219,7 +252,7 @@ class ModifiedState:
     :type loss: Optional[Any]
     :param modifier_data: The modifier data used to modify the
         model, optimizer, and loss
-    :type modifier_data: Optional[List[Dict[str, Any]]]
+    :type modifier_data: Optional[list[dict[str, Any]]]
     """
 
     model: Any | None = None
@@ -239,7 +272,7 @@ class ModifiedState:
         :type loss: Any
         :param modifier_data: The modifier data used to modify the model, optimizer,
             and loss
-        :type modifier_data: List[Dict[str, Any]]
+        :type modifier_data: list[dict[str, Any]]
         """
         self.model = model
         self.optimizer = optimizer

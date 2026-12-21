@@ -8,7 +8,9 @@ Example:
         --text-calibration-samples 128 \
         --quant-mode wna8 --output-dir /path/to/DeepSeek-V4.1-Flash-WNa8
 
-The primary calibration dataset is multimodal. Each image row is converted
+The primary calibration dataset accepts image rows or text conversations.
+Text sources are normalized before mixing datasets with different metadata.
+Each image row is converted
 using the DeepSeek-V4.1 image preprocessing contract into ViT patches and
 image-span metadata. Optional text rows are appended to the same prompt so
 every calibration batch exercises the vision tower, aligner, text backbone and
@@ -20,7 +22,13 @@ with FP32 weight scales in every quantization mode.
 Attention ``wo_a`` projections are quantized with the other attention
 projections by default.
 Pass ``--no-quantize-wo-a`` to keep them in execution precision instead.
-Pass ``--use-float32-scale-dtype`` to use FP32 weight scales for all PTQ groups.
+RTN reuses calibration outputs by default, including EP runs. RTN compression
+happens after boundary propagation, so ``--propagate-error`` cannot propagate
+RTN quantization error; an explicit request is downgraded to calibration
+output reuse with a warning. GPTQ defaults to the post-update forward and
+supports both ``--propagate-error`` and ``--no-propagate-error``.
+FP32 weight scales are used by default for all PTQ groups; pass
+``--no-use-float32-scale-dtype`` to store scales in execution dtype instead.
 Output tensor names and quantization selectors use the original checkpoint
 namespace unless ``--no-save-raw-checkpoint-format`` is set.
 """
@@ -44,20 +52,55 @@ from PIL import Image, ImageOps
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer
 
-from datasets import Dataset, concatenate_datasets, load_dataset
+from llmcompressor.datasets import (
+    build_calibration_messages,
+    load_calibration_datasets,
+)
 from llmcompressor.modeling.deepseekv41 import (
     DeepseekV41NativeForCausalLM,
     ModelConfig,
 )
+from llmcompressor.modifiers.gptq import GPTQModifier
 from llmcompressor.modifiers.quantization import QuantizationModifier
-from llmcompressor.modifiers.transform.imatrix import IMatrixGatherer
-from llmcompressor.streaming import DeepSeekV41WeightMaterializer, streaming_oneshot
+from llmcompressor.streaming import (
+    DeepSeekV41WeightMaterializer,
+    get_higgs_config_streaming,
+    streaming_oneshot,
+)
+from llmcompressor.utils import ImatrixFallbackStats
 
 _WO_A_PATTERN = r"re:.*\.attn\.wo_a$"
+_ENGRAM_WKV_PATTERN = r"re:.*\.engram\.wkv$"
+
+
+def _quantization_scheme(bits, targets, *, scale_dtype=None, use_imatrix=False):
+    return QuantizationScheme(
+        targets=targets,
+        weights=QuantizationArgs(
+            num_bits=bits,
+            type="int",
+            strategy="channel",
+            symmetric=True,
+            observer="imatrix_mse" if use_imatrix else "minmax",
+            scale_dtype=scale_dtype,
+        ),
+        input_activations=QuantizationArgs(
+            num_bits=8,
+            type="int",
+            strategy="token",
+            symmetric=True,
+            dynamic=True,
+        ),
+    )
 
 
 def _schemes(
-    mode, *, quantize_wo_a=True, quantize_engram_wkv=False, scale_dtype=None
+    mode,
+    *,
+    quantize_wo_a=True,
+    quantize_engram_wkv=False,
+    scale_dtype=None,
+    use_imatrix=False,
 ):
     routed = r"re:model\.(layers|mtp)\.\d+\.ffn\.experts\.\d+\.(w1|w2|w3)$"
     other = [
@@ -69,42 +112,30 @@ def _schemes(
     if quantize_wo_a:
         other.append(_WO_A_PATTERN)
 
-    def scheme(bits, targets, *, scale_dtype=None):
-        return QuantizationScheme(
-            targets=targets,
-            weights=QuantizationArgs(
-                num_bits=bits,
-                type="int",
-                strategy="channel",
-                symmetric=True,
-                observer="imatrix_mse",
-                scale_dtype=scale_dtype,
-            ),
-            input_activations=QuantizationArgs(
-                num_bits=8,
-                type="int",
-                strategy="token",
-                symmetric=True,
-                dynamic=True,
-            ),
-        )
-
     if mode == "wna8":
         groups = {
-            "routed_w4a8": scheme(4, [routed], scale_dtype=scale_dtype),
-            "other_w8a8": scheme(8, other, scale_dtype=scale_dtype),
+            "routed_w4a8": _quantization_scheme(
+                4, [routed], scale_dtype=scale_dtype, use_imatrix=use_imatrix
+            ),
+            "other_w8a8": _quantization_scheme(
+                8, other, scale_dtype=scale_dtype, use_imatrix=use_imatrix
+            ),
         }
     else:
         groups = {
-            "all": scheme(
-                8 if mode == "w8a8" else 4, [routed, *other], scale_dtype=scale_dtype
+            "all": _quantization_scheme(
+                8 if mode == "w8a8" else 4,
+                [routed, *other],
+                scale_dtype=scale_dtype,
+                use_imatrix=use_imatrix,
             )
         }
     if quantize_engram_wkv:
-        groups["engram_w8a8"] = scheme(
+        groups["engram_w8a8"] = _quantization_scheme(
             8,
-            [r"re:model\.layers\.\d+\.engram\.wkv$"],
+            [_ENGRAM_WKV_PATTERN],
             scale_dtype=torch.float32,
+            use_imatrix=use_imatrix,
         )
     ignores = [
         "model.lm_head",
@@ -125,76 +156,18 @@ def _schemes(
     return groups, ignores
 
 
-def _is_local_json(value: str) -> bool:
-    path = Path(value).expanduser()
-    return path.is_file() or path.suffix.lower() in {".json", ".jsonl"}
-
-
-def _load_source(source: str, split: str, samples: int) -> Dataset:
-    if _is_local_json(source):
-        return load_dataset("json", data_files=source, split=f"train[:{samples}]")
-    return load_dataset(source, split=f"{split}[:{samples}]")
-
-
-def load_calibration_datasets(
-    sources: list[str],
-    split: str,
-    text_sources: list[str],
-    text_split: str,
-    samples: int,
-    text_samples: int,
-    seed: int,
-) -> tuple[Dataset, list[dict[str, Any]]]:
-    """Load multimodal and text calibration data from independent splits."""
-    if not sources:
-        raise ValueError("At least one multimodal calibration dataset is required")
-    if samples < len(sources):
-        raise ValueError(
-            "num-calibration-samples must be at least the number of multimodal "
-            f"dataset sources ({samples} < {len(sources)})"
+def _higgs_candidate_schemes(
+    candidate_bits, *, scale_dtype=None, use_imatrix=False
+):
+    return [
+        _quantization_scheme(
+            bits,
+            ["Linear"],
+            scale_dtype=scale_dtype,
+            use_imatrix=use_imatrix,
         )
-
-    base, remainder = divmod(samples, len(sources))
-    parts = []
-    for index, source in enumerate(sources):
-        count = base + (index < remainder)
-        parts.append(_load_source(source, split, count).shuffle(seed=seed))
-    if len(parts) == 1:
-        multimodal = parts[0]
-    else:
-        columns = [tuple(part.column_names) for part in parts]
-        if any(value != columns[0] for value in columns[1:]):
-            raise ValueError(
-                f"Multimodal calibration sources have different columns: {columns}"
-            )
-        multimodal = concatenate_datasets(parts)
-
-    if text_samples == 0:
-        return multimodal, []
-    if not text_sources:
-        raise ValueError(
-            "--text-calibration-samples is nonzero but --text-dataset-id is empty"
-        )
-    if text_samples < len(text_sources):
-        raise ValueError(
-            "text-calibration-samples must be at least the number of text "
-            f"dataset sources ({text_samples} < {len(text_sources)})"
-        )
-    base, remainder = divmod(text_samples, len(text_sources))
-    text_parts = []
-    for index, source in enumerate(text_sources):
-        count = base + (index < remainder)
-        text_parts.append(_load_source(source, text_split, count).shuffle(seed=seed))
-    if len(text_parts) == 1:
-        text_dataset = text_parts[0]
-    else:
-        columns = [tuple(part.column_names) for part in text_parts]
-        if any(value != columns[0] for value in columns[1:]):
-            raise ValueError(
-                f"Text calibration sources have different columns: {columns}"
-            )
-        text_dataset = concatenate_datasets(text_parts)
-    return multimodal, list(text_dataset)
+        for bits in candidate_bits
+    ]
 
 
 def _load_encoding(model_id: Path):
@@ -221,106 +194,15 @@ def _load_image_processor(model_id: Path):
     return module
 
 
-def _caption_text(example: dict[str, Any]) -> str:
-    caption = example.get("caption", "")
-    if isinstance(caption, (list, tuple)):
-        caption = caption[0] if caption else ""
-    return str(caption)
-
-
-def _image_as_data_url(image: Any) -> str:
-    if isinstance(image, dict):
-        if image.get("bytes") is not None:
-            image = Image.open(io.BytesIO(image["bytes"]))
-        elif image.get("path"):
-            image = Image.open(image["path"])
-        else:
-            raise ValueError("Image records must contain bytes or path")
-    if not hasattr(image, "save"):
-        raise TypeError(f"Unsupported calibration image type: {type(image)!r}")
-    buffered = io.BytesIO()
-    image.convert("RGB").save(buffered, format="PNG")
-    encoded = base64.b64encode(buffered.getvalue()).decode("utf-8")
-    return f"data:image/png;base64,{encoded}"
-
-
-def _normalize_text_content(content: Any) -> list[dict[str, str]]:
-    if isinstance(content, str):
-        return [{"type": "text", "text": content}]
-    if isinstance(content, dict):
-        content = [content]
-    normalized = []
-    if not isinstance(content, (list, tuple)):
-        return normalized
-    for item in content:
-        if isinstance(item, str):
-            normalized.append({"type": "text", "text": item})
-        elif isinstance(item, dict):
-            if item.get("type") == "text":
-                normalized.append({"type": "text", "text": str(item.get("text", ""))})
-            elif "text" in item:
-                normalized.append({"type": "text", "text": str(item["text"])})
-    return normalized
-
-
-def _format_text_example(example: dict[str, Any]) -> list[dict[str, Any]]:
-    messages = example.get("messages")
-    if messages is None:
-        text = example.get("text")
-        if text is None:
-            raise ValueError("Text calibration records must contain messages or text")
-        return [{"role": "user", "content": [{"type": "text", "text": str(text)}]}]
-
-    formatted = []
-    for message in messages:
-        if not isinstance(message, dict) or "role" not in message:
-            continue
-        content = _normalize_text_content(message.get("content", ""))
-        if content:
-            formatted.append({"role": message["role"], "content": content})
-    if not formatted:
-        raise ValueError("Text calibration example contains no usable messages")
-    return formatted
-
-
-def _multimodal_messages(example: dict[str, Any]) -> list[dict[str, Any]]:
-    if "image" not in example or example["image"] is None:
-        raise ValueError("Multimodal calibration examples must contain an image")
-    return [
-        {
-            "role": "user",
-            "content": [
-                {
-                    "type": "image_url",
-                    "image_url": {"url": _image_as_data_url(example["image"])},
-                },
-                {"type": "text", "text": "What does the image show?"},
-            ],
-        },
-        {
-            "role": "assistant",
-            "content": [{"type": "text", "text": _caption_text(example)}],
-        },
-    ]
-
-
 def _build_calibration_messages(
     example: dict[str, Any],
     text_example: dict[str, Any] | None,
 ) -> tuple[list[dict[str, Any]], bool]:
-    if "image" in example and example["image"] is not None:
-        messages = _multimodal_messages(example)
-        if text_example is not None:
-            messages.extend(_format_text_example(text_example))
-        return messages, True
     if "input_ids" in example:
         return [example], False
-    if "messages" in example:
-        return _format_text_example(example), False
-    if "text" in example:
-        return _format_text_example(example), False
-    raise ValueError(
-        "Calibration examples must contain image, messages, text, or input_ids"
+    return (
+        build_calibration_messages(example, text_example, image_format="image_url"),
+        example.get("image") is not None,
     )
 
 
@@ -698,14 +580,39 @@ def main():
     parser.add_argument(
         "--use-float32-scale-dtype",
         action=argparse.BooleanOptionalAction,
-        default=False,
+        default=True,
         help="Use float32 for all PTQ weight scale tensors instead of bfloat16.",
+    )
+    parser.add_argument(
+        "--use-imatrix",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use the iMatrix MSE observer for weight scales (default: enabled).",
     )
     parser.add_argument("--num-calibration-samples", type=int, default=128)
     parser.add_argument("--text-calibration-samples", type=int, default=0)
     parser.add_argument("--max-sequence-length", type=int, default=2048)
     parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument(
+        "--propagate-error",
+        "--propagate_error",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run an updated-weight propagation pass when supported; RTN requests "
+        "are downgraded to calibration output reuse with a warning "
+        "(default: RTN reuses outputs, GPTQ propagates).",
+    )
     parser.add_argument("--device", help="Execution device, e.g. cpu or cuda:0")
+    parser.add_argument(
+        "--expert-parallel-devices",
+        nargs="+",
+        help="Expert owner devices, e.g. cuda:0 cuda:1; first must match --device.",
+    )
+    parser.add_argument(
+        "--expert-parallel-token-budget",
+        default="auto",
+        help="Per-owner routed token ceiling, or auto for memory-based capacities.",
+    )
     parser.add_argument("--reasoning-effort", type=int, default=75)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
@@ -722,14 +629,72 @@ def main():
     )
     parser.add_argument("--moe-calibrate-all-experts", action="store_true")
     parser.add_argument("--checkpoint-progress", action="store_true")
-    parser.add_argument("--async-save", action="store_true")
+    parser.add_argument(
+        "--async-save",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Overlap checkpoint writes with computation (default: enabled "
+        "unless --checkpoint-progress is set).",
+    )
     parser.add_argument(
         "--save-raw-checkpoint-format",
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Use raw DeepSeek tensor names and quantization targets in the output.",
     )
+    parser.add_argument(
+        "--use-gptq-quantization",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Use GPTQ quantization instead of PTQ (default: disabled).",
+    )
+    parser.add_argument(
+        "--use-higgs-quantization",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Use bounded streaming HIGGS to select the per-layer weight "
+            "bitwidth before PTQ or GPTQ."
+        ),
+    )
+    parser.add_argument(
+        "--higgs-candidate-bits",
+        type=int,
+        nargs="+",
+        choices=(4, 8),
+        default=[4, 8],
+        help="Candidate weight bitwidths for HIGGS (default: 4 8).",
+    )
+    parser.add_argument(
+        "--higgs-target-bitwidth",
+        type=float,
+        default=6.0,
+        help="HIGGS parameter-weighted average weight bitwidth limit.",
+    )
+    parser.add_argument(
+        "--higgs-target-act-bitwidth",
+        type=float,
+        default=None,
+        help="Optional HIGGS parameter-weighted average activation bitwidth limit.",
+    )
+    parser.add_argument(
+        "--higgs-allow-unquantized",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Allow HIGGS to leave selected matched weights unquantized.",
+    )
     args = parser.parse_args()
+    if args.async_save is None:
+        args.async_save = not args.checkpoint_progress
+    if args.checkpoint_progress and args.async_save:
+        parser.error("--async-save cannot be combined with --checkpoint-progress")
+    if args.expert_parallel_token_budget != "auto":
+        try:
+            args.expert_parallel_token_budget = int(args.expert_parallel_token_budget)
+        except ValueError:
+            parser.error("--expert-parallel-token-budget must be auto or an integer")
+        if args.expert_parallel_token_budget <= 0:
+            parser.error("--expert-parallel-token-budget must be positive")
     if (
         min(args.num_calibration_samples, args.max_sequence_length, args.batch_size)
         <= 0
@@ -741,6 +706,17 @@ def main():
         parser.error("DeepSeek V4.1 multimodal calibration requires --batch-size 1")
     if not 1 <= args.reasoning_effort <= 100:
         parser.error("reasoning-effort must be within 1..100")
+    if args.higgs_target_bitwidth <= 0:
+        parser.error("--higgs-target-bitwidth must be positive")
+    if (
+        args.higgs_target_act_bitwidth is not None
+        and args.higgs_target_act_bitwidth <= 0
+    ):
+        parser.error("--higgs-target-act-bitwidth must be positive")
+    if args.use_higgs_quantization:
+        args.higgs_candidate_bits = sorted(set(args.higgs_candidate_bits))
+        if not args.higgs_candidate_bits:
+            parser.error("--higgs-candidate-bits must contain at least one bitwidth")
     tokenizer = AutoTokenizer.from_pretrained(args.model_id, local_files_only=True)
     config = ModelConfig.from_pretrained(args.model_id, local_files_only=True)
     text = config.text_config
@@ -763,38 +739,85 @@ def main():
         quantize_wo_a=args.quantize_wo_a,
         quantize_engram_wkv=args.quantize_engram_wkv,
         scale_dtype=torch.float32 if args.use_float32_scale_dtype else None,
+        use_imatrix=args.use_imatrix,
     )
+    fixed_groups = dict(groups)
+    materializer = DeepSeekV41WeightMaterializer(
+        save_raw_checkpoint_format=args.save_raw_checkpoint_format,
+        source_has_mtp=has_mtp,
+    )
+    if args.use_higgs_quantization:
+        higgs_ignores = list(ignores)
+        if args.quantize_engram_wkv:
+            higgs_ignores.append(_ENGRAM_WKV_PATTERN)
+        higgs_config = get_higgs_config_streaming(
+            args.model_id,
+            candidate_schemes=_higgs_candidate_schemes(
+                args.higgs_candidate_bits,
+                scale_dtype=(
+                    torch.float32 if args.use_float32_scale_dtype else None
+                ),
+                use_imatrix=args.use_imatrix,
+            ),
+            targets=["Linear"],
+            ignore=higgs_ignores,
+            target_avg_bitwidth=args.higgs_target_bitwidth,
+            target_avg_act_bitwidth=args.higgs_target_act_bitwidth,
+            device=args.device,
+            allow_unquantized=args.higgs_allow_unquantized,
+            materializer=materializer,
+            target_dtype=torch.bfloat16,
+        )
+        groups = dict(higgs_config.config_groups)
+        if args.quantize_engram_wkv:
+            groups["engram_w8a8"] = fixed_groups["engram_w8a8"]
+        ignores = [
+            value
+            for value in (higgs_config.ignore or higgs_ignores)
+            if value != _ENGRAM_WKV_PATTERN
+        ]
+        print(
+            "HIGGS selected "
+            f"{len(groups)} config group(s) from bits "
+            f"{args.higgs_candidate_bits} at average weight bitwidth "
+            f"{args.higgs_target_bitwidth:.3f}"
+        )
     factory = partial(
         DeepseekV41NativeForCausalLM,
         tokenizer=tokenizer,
         engram_checkpoint=args.model_id,
     )
-    result = streaming_oneshot(
-        model=args.model_id,
-        model_config=config,
-        model_factory=factory,
-        dataset=_load_dataset(args, tokenizer, config),
-        tokenizer=tokenizer,
-        recipe=[
-            IMatrixGatherer(ignore=ignores),
-            QuantizationModifier(config_groups=groups, ignore=ignores),
-        ],
-        output_dir=args.output_dir,
-        work_dir=args.work_dir,
-        num_calibration_samples=args.num_calibration_samples,
-        max_seq_length=args.max_sequence_length,
-        batch_size=args.batch_size,
-        shuffle_calibration_samples=False,
-        device=args.device,
-        moe_calibrate_all_experts=args.moe_calibrate_all_experts,
-        materializer=DeepSeekV41WeightMaterializer(
-            save_raw_checkpoint_format=args.save_raw_checkpoint_format,
-            source_has_mtp=has_mtp,
-        ),
-        checkpoint_progress=args.checkpoint_progress,
-        async_save=args.async_save,
-        pack_to_int8=True,
+
+    modifier = (
+        GPTQModifier(config_groups=groups, ignore=ignores)
+        if args.use_gptq_quantization
+        else QuantizationModifier(config_groups=groups, ignore=ignores)
     )
+
+    with ImatrixFallbackStats():
+        result = streaming_oneshot(
+            model=args.model_id,
+            model_config=config,
+            model_factory=factory,
+            dataset=_load_dataset(args, tokenizer, config),
+            tokenizer=tokenizer,
+            recipe=[modifier],
+            output_dir=args.output_dir,
+            work_dir=args.work_dir,
+            num_calibration_samples=args.num_calibration_samples,
+            max_seq_length=args.max_sequence_length,
+            batch_size=args.batch_size,
+            shuffle_calibration_samples=False,
+            device=args.device,
+            expert_parallel_devices=args.expert_parallel_devices,
+            expert_parallel_token_budget=args.expert_parallel_token_budget,
+            moe_calibrate_all_experts=args.moe_calibrate_all_experts,
+            materializer=materializer,
+            checkpoint_progress=args.checkpoint_progress,
+            async_save=args.async_save,
+            propagate_error=args.propagate_error,
+            pack_to_int8=True,
+        )
     tokenizer.save_pretrained(result)
     print(f"Saved V4.1 {args.quant_mode.upper()} checkpoint to {result}")
 

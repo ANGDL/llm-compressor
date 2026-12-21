@@ -1,9 +1,7 @@
 import io
 from contextlib import redirect_stdout
-from unittest.mock import MagicMock, patch
 
 import pytest
-import torch
 from torch import nn
 
 from llmcompressor.utils.imatrix_fallback_stats import (
@@ -74,9 +72,7 @@ class TestWarningSink:
         _reset_class_state()
         ImatrixFallbackStats._current_module.set("model.layers.1")
         _imatrix_warning_sink(
-            _FakeMessage(
-                "imatrix_mse: all zeros. Falling back to uniform MSE."
-            )
+            _FakeMessage("imatrix_mse: all zeros. Falling back to uniform MSE.")
         )
         assert ImatrixFallbackStats._all_zero["model.layers.1"] == 1
         assert len(ImatrixFallbackStats._no_importance) == 0
@@ -87,8 +83,7 @@ class TestWarningSink:
         ImatrixFallbackStats._current_module.set("model.layers.2")
         _imatrix_warning_sink(
             _FakeMessage(
-                "imatrix_mse: contains non-finite values."
-                " Falling back to uniform MSE."
+                "imatrix_mse: contains non-finite values. Falling back to uniform MSE."
             )
         )
         assert ImatrixFallbackStats._other["model.layers.2"] == 1
@@ -204,7 +199,7 @@ class TestContextManager:
         _reset_class_state()
         buf = io.StringIO()
         with redirect_stdout(buf):
-            with ImatrixFallbackStats() as stats:
+            with ImatrixFallbackStats():
                 token = ImatrixFallbackStats._current_module.set("mod")
                 try:
                     _imatrix_warning_sink(
@@ -312,9 +307,10 @@ class TestIntegrationWithObserver:
         _reset_class_state()
 
     def test_no_importance_fallback_is_tracked(self):
-        """Observer without gatherer falls back and the warning is counted."""
-        from llmcompressor.observers.imatrix import IMatrixMSEObserver
+        """Observer without importance data falls back and is counted."""
         from compressed_tensors.quantization import QuantizationArgs
+
+        from llmcompressor.observers.imatrix import IMatrixMSEObserver
 
         stats = ImatrixFallbackStats()
         stats.install_hooks()
@@ -341,8 +337,9 @@ class TestIntegrationWithObserver:
 
     def test_attach_without_module_name_uses_class_name(self):
         """When no module name is recorded, observer uses class name as fallback."""
-        from llmcompressor.observers.imatrix import IMatrixMSEObserver
         from compressed_tensors.quantization import QuantizationArgs
+
+        from llmcompressor.observers.imatrix import IMatrixMSEObserver
 
         stats = ImatrixFallbackStats()
         stats.install_hooks()
@@ -359,6 +356,29 @@ class TestIntegrationWithObserver:
         # After attach, the instance should have the class name fallback
         assert observer._imatrix_script_module_name == "Linear"
 
+        stats.remove_hooks()
+
+    def test_late_module_registration_updates_validation_name(self):
+        """Names registered after attach are used when importance is validated."""
+        from compressed_tensors.quantization import QuantizationArgs
+
+        from llmcompressor.observers.imatrix import IMatrixMSEObserver
+
+        stats = ImatrixFallbackStats()
+        stats.install_hooks()
+        module = nn.Linear(16, 32, bias=False)
+        args = QuantizationArgs(
+            observer="imatrix_mse",
+            strategy="channel",
+        )
+        observer = IMatrixMSEObserver(base_name="weight", args=args)
+        observer.attach(module)
+        ImatrixFallbackStats.register_modules({"model.layers.0.proj": module})
+
+        observer.update_statistics_from_observed(module.weight.data.clone())
+
+        assert ImatrixFallbackStats._no_importance["model.layers.0.proj"] >= 1
+        assert "Linear" not in ImatrixFallbackStats._no_importance
         stats.remove_hooks()
 
     def test_context_var_isolation(self):
@@ -385,9 +405,7 @@ class TestIntegrationWithObserver:
         # Now for mod_b
         token_b = ImatrixFallbackStats._current_module.set("layer.b")
         _imatrix_warning_sink(
-            _FakeMessage(
-                "imatrix_mse: all zeros. Falling back to uniform MSE."
-            )
+            _FakeMessage("imatrix_mse: all zeros. Falling back to uniform MSE.")
         )
         ImatrixFallbackStats._current_module.reset(token_b)
 
@@ -415,10 +433,8 @@ class TestClassPatches:
 
     def test_patches_are_applied_once(self):
         from llmcompressor.observers.imatrix import IMatrixMSEObserver
-        from llmcompressor.modifiers.transform.imatrix import IMatrixGatherer
 
         # Store originals before first call
-        original_gatherer_init = IMatrixGatherer.on_initialize
         original_attach = IMatrixMSEObserver.attach
         original_validate = IMatrixMSEObserver._get_validated_importance
 
@@ -426,17 +442,14 @@ class TestClassPatches:
         stats.install_hooks()
 
         # After first install, methods should be patched
-        assert IMatrixGatherer.on_initialize is not original_gatherer_init
         assert IMatrixMSEObserver.attach is not original_attach
         assert IMatrixMSEObserver._get_validated_importance is not original_validate
 
-        patched_gatherer_init = IMatrixGatherer.on_initialize
         patched_attach = IMatrixMSEObserver.attach
         patched_validate = IMatrixMSEObserver._get_validated_importance
 
         # Second install should not re-patch
         stats.install_hooks()
-        assert IMatrixGatherer.on_initialize is patched_gatherer_init
         assert IMatrixMSEObserver.attach is patched_attach
         assert IMatrixMSEObserver._get_validated_importance is patched_validate
 

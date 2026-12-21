@@ -1,10 +1,14 @@
 from types import SimpleNamespace
 
+import pytest
 import torch
 import torch.nn as nn
+from transformers import AutoConfig
 from transformers.modeling_outputs import CausalLMOutputWithPast  # noqa: F401
 
 import llmcompressor.modeling.glm_moe_dsa_mtp as glm_mtp
+from llmcompressor.entrypoints.oneshot import Oneshot
+from llmcompressor.modifiers.quantization import QuantizationModifier
 from llmcompressor.pipelines.sequential.helpers import trace_subgraphs
 
 # CausalLMOutputWithPast must remain in globals for the recompiled fake forward.
@@ -27,6 +31,7 @@ class _Backbone(nn.Module):
     def __init__(self):
         super().__init__()
         self.embed_tokens = nn.Embedding(32, 1)
+        self.layers = nn.ModuleList(nn.Identity() for _ in range(4))
         self.rotary_calls = []
 
     def forward(self, input_ids=None, inputs_embeds=None, **kwargs):
@@ -75,7 +80,7 @@ def _attach_recording_mtp(monkeypatch):
     return model, _RecordingMTPLayer.instances[0]
 
 
-def test_attached_mtp_uses_shifted_inputs_and_explicit_causal_mask(monkeypatch):
+def test_attached_mtp_uses_shifted_inputs_and_original_padding_mask(monkeypatch):
     model, mtp = _attach_recording_mtp(monkeypatch)
     input_ids = torch.tensor([[5, 6, 7, 8, 9], [10, 11, 12, 13, 14]])
     position_ids = torch.arange(5).unsqueeze(0)
@@ -95,6 +100,15 @@ def test_attached_mtp_uses_shifted_inputs_and_explicit_causal_mask(monkeypatch):
     )
     torch.testing.assert_close(call["position_ids"], torch.arange(1, 5).unsqueeze(0))
     assert call["cache_position"] is None
+    assert call["attention_mask"] is attention_mask
+
+
+def test_mtp_legacy_additive_mask(monkeypatch):
+    monkeypatch.setattr(glm_mtp, "_COMPRESSION_MASK_FACTORY", None)
+    padding_mask = torch.tensor([[1, 1, 1, 1, 1], [0, 0, 1, 1, 1]])
+    mask = glm_mtp._build_mtp_attention_mask(
+        None, torch.zeros(2, 4, 1), torch.arange(1, 5)[None], padding_mask
+    )
 
     mask_value = -1e4
     expected_mask = torch.tensor(
@@ -106,12 +120,63 @@ def test_attached_mtp_uses_shifted_inputs_and_explicit_causal_mask(monkeypatch):
         ],
         dtype=torch.float32,
     )
-    torch.testing.assert_close(call["attention_mask"][0, 0], expected_mask)
+    torch.testing.assert_close(mask[0, 0], expected_mask)
     expected_padded_mask = expected_mask.clone()
     expected_padded_mask[:, 0] = mask_value
     torch.testing.assert_close(
-        call["attention_mask"][1, 0], expected_padded_mask
+        mask[1, 0], expected_padded_mask
     )
+
+
+@pytest.mark.parametrize("padded", [True, False])
+def test_mtp_compression_mask_uses_valid_token_pairs(monkeypatch, padded):
+    def create_mask(config, inputs_embeds, attention_mask, cache):
+        assert cache is None
+        if attention_mask is None:
+            return torch.arange(inputs_embeds.shape[1] + 1)[None].expand(2, -1)
+        return nn.functional.pad(attention_mask.cumsum(-1), (1, 0))
+
+    monkeypatch.setattr(glm_mtp, "_COMPRESSION_MASK_FACTORY", create_mask)
+    padding_mask = torch.tensor([[0, 0, 1, 1, 1], [1, 1, 1, 0, 0]]) if padded else None
+    mask = glm_mtp._build_mtp_attention_mask(
+        None, torch.zeros(2, 4, 1), torch.arange(1, 5)[None], padding_mask
+    )
+    expected = (
+        [[0, 0, 0, 1, 2], [0, 1, 2, 2, 2]] if padded else [[0, 1, 2, 3, 4]] * 2
+    )
+    torch.testing.assert_close(mask, torch.tensor(expected))
+
+
+def test_glm_oneshot_relaxes_only_attached_mtp_validation(monkeypatch):
+    model, mtp = _attach_recording_mtp(monkeypatch)
+    model.config.name_or_path = "unused"
+    model.config.get_text_config = lambda: model.config
+    config = SimpleNamespace()
+    monkeypatch.setattr(AutoConfig, "from_pretrained", lambda *_, **kwargs: config)
+    mtp.proj = nn.Linear(1, 1)
+    backbone = model.model
+    del model.model
+    model.mtp = mtp
+    model.model = backbone
+    recipe = QuantizationModifier(scheme="W8A16", weight_observer="imatrix_mse")
+    entrypoint = glm_mtp.GlmMoeDsaOneshot.__new__(glm_mtp.GlmMoeDsaOneshot)
+    entrypoint.recipe = recipe
+    entrypoint.recipe_args = SimpleNamespace(stage=None)
+    entrypoint.model_args = SimpleNamespace(trust_remote_code_model=False)
+
+    with pytest.raises(ValueError, match="data-free schemes only"):
+        Oneshot.validate_model(entrypoint, model)
+    entrypoint.validate_model(model)
+    assert entrypoint.recipe is recipe
+
+    config.quantization_config = {"quant_method": "other"}
+    with pytest.raises(ValueError, match="already quantized"):
+        entrypoint.validate_model(model)
+    assert entrypoint.recipe is recipe
+
+    model.mtp = nn.Sequential(nn.Linear(1, 1))
+    with pytest.raises(ValueError, match="data-free schemes only"):
+        entrypoint.validate_model(model)
 
 
 def test_attached_mtp_supports_inputs_embeds(monkeypatch):
@@ -135,7 +200,7 @@ def test_attached_forward_exposes_mtp_to_sequential_tracer(monkeypatch):
     subgraphs = trace_subgraphs(
         model,
         sample_input,
-        sequential_targets=["_RecordingMTPLayer"],
+        sequential_targets=model._no_split_modules,
         ignore=[],
     )
 
@@ -144,4 +209,6 @@ def test_attached_forward_exposes_mtp_to_sequential_tracer(monkeypatch):
         for subgraph in subgraphs
         for node in subgraph.graph.find_nodes(op="call_module")
     ]
-    assert "mtp" in traced_targets
+    assert traced_targets.count("model.layers.4") == 1
+    assert model.get_submodule("model.layers.4") is model.mtp
+    assert "mtp" not in dict(model.named_modules())

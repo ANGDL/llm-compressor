@@ -1,5 +1,5 @@
 from abc import abstractmethod
-from typing import Dict, List, Optional, Tuple, TypedDict
+from typing import Optional, TypedDict
 
 import torch
 from compressed_tensors import InternalModule
@@ -16,7 +16,7 @@ from llmcompressor.observers.helpers import flatten_for_calibration
 __all__ = ["Observer", "MinMaxTuple", "QParamsDict"]
 
 
-MinMaxTuple = Tuple[torch.Tensor, torch.Tensor]
+MinMaxTuple = tuple[torch.Tensor, torch.Tensor]
 
 
 class QParamsDict(TypedDict, total=False):
@@ -38,10 +38,10 @@ class Observer(InternalModule, RegistryMixin):
     """
 
     # Dict of statistic attribute names to reduce operations for DDP synchronization
-    _act_sync_dict: Dict[str, dist.ReduceOp] = {}
+    _act_sync_dict: dict[str, dist.ReduceOp] = {}
 
     # Attribute names that constitute this observer's statistics
-    _stats_attrs: List[str] = ["min_vals", "max_vals"]
+    _stats_attrs: list[str] = ["min_vals", "max_vals"]
 
     def __init__(
         self,
@@ -51,7 +51,9 @@ class Observer(InternalModule, RegistryMixin):
     ):
         super().__init__()
         self.base_name = base_name
-        self.args = args
+        # Search observers temporarily patch strategy while owner updates may run
+        # concurrently, so each observer must own independent mutable arguments.
+        self.args = args.model_copy(deep=True)
 
         self.args.observer_kwargs = self.args.observer_kwargs or {}
         self.args.observer_kwargs.update(observer_kwargs)
@@ -106,9 +108,9 @@ class Observer(InternalModule, RegistryMixin):
 
         :return: dict with keys "scale", "zero_point", and "global_scale"
         """
-        assert (
-            self.has_statistics
-        ), "No statistics available. Call observer(value) first."
+        assert self.has_statistics, (
+            "No statistics available. Call observer(value) first."
+        )
 
         validate_scale_dtype(self.args.scale_dtype, self.min_vals.dtype)
 
@@ -141,6 +143,7 @@ class Observer(InternalModule, RegistryMixin):
         :param observed: value being observed
         :return: self for method chaining
         """
+        observed = observed.detach()
         if observed.numel() == 0:
             return self
 
@@ -154,7 +157,7 @@ class Observer(InternalModule, RegistryMixin):
 
         return self
 
-    def sync_activation_stats(self) -> List[dist.Work]:
+    def sync_activation_stats(self) -> list[dist.Work]:
         """All-reduce accumulated activation statistics across DDP ranks.
 
             note: weight statistics don't need to be synced since weights
@@ -192,9 +195,9 @@ class Observer(InternalModule, RegistryMixin):
 
         :return: dict mapping each stats attr name to its tensor
         """
-        assert (
-            self.has_statistics
-        ), "No statistics available. Call observer(value) first."
+        assert self.has_statistics, (
+            "No statistics available. Call observer(value) first."
+        )
         return {attr: getattr(self, attr) for attr in self._stats_attrs}
 
     def attach(self, module: torch.nn.Module) -> None:

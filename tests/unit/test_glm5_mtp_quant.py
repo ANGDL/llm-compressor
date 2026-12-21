@@ -1,10 +1,9 @@
 """
 Create a tiny GlmMoeDsa model (same architecture as GLM-5.1, parameters < 1B)
 with random weights, including a proper MTP layer at index `num_hidden_layers`,
-save it to disk, then run end-to-end W8A8 GPTQ quantization to verify that
-the MTP layer is quantized alongside the main model.
+save it to disk, then calibrate and quantize the backbone and MTP together.
 
-The test mirrors the real ``glm5_w8a8.py`` pipeline:
+The test mirrors the real ``glm5_wNa8.py`` pipeline:
   load model -> load tokenizer -> preprocess text -> tokenize -> oneshot -> save
 
 Usage::
@@ -21,13 +20,16 @@ Usage::
 
 import argparse
 import copy
+import json
 import os
 import tempfile
+from pathlib import Path
 
 import pytest
 import torch
 import torch.nn as nn
-from datasets import Dataset
+from compressed_tensors.quantization import QuantizationArgs, QuantizationScheme
+from compressed_tensors.utils.match import match_targets
 from safetensors import safe_open
 from safetensors.torch import save_file
 from tokenizers import Tokenizer
@@ -42,10 +44,11 @@ from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import (
     GlmMoeDsaRMSNorm,
 )
 
-from llmcompressor import oneshot
+from datasets import Dataset
 from llmcompressor.modeling.glm_moe_dsa import CalibrationGlmMoeDsaMoE  # noqa: F401
-from llmcompressor.modeling.glm_moe_dsa_mtp import attach_mtp_layer
+from llmcompressor.modeling.glm_moe_dsa_mtp import GlmMoeDsaOneshot, attach_mtp_layer
 from llmcompressor.modifiers.gptq import GPTQModifier
+from llmcompressor.modifiers.quantization import QuantizationModifier
 
 # ---------------------------------------------------------------------------
 # Scaled-down config  (same architecture as GLM-5.1, ~29 M parameters)
@@ -343,14 +346,16 @@ def verify_mtp_quantized(model: GlmMoeDsaForCausalLM) -> None:
     print(f"\n[verify] PASSED - {quantized}/{len(mtp_linears)} MTP Linear layers quantized.")
 
 
-def verify_layer78_export(save_dir: str, mtp_idx: int) -> None:
+def verify_mtp_export(save_dir: str, model: GlmMoeDsaForCausalLM) -> None:
+    mtp_idx = model.config.num_hidden_layers
     prefix = f"model.layers.{mtp_idx}."
     eh_proj_weight_key = prefix + "eh_proj.weight"
     bad_keys = []
     dtype_summary: dict[str, torch.dtype] = {}
 
     with safe_open(os.path.join(save_dir, "model.safetensors"), framework="pt") as f:
-        for key in f.keys():
+        keys = set(f.keys())
+        for key in keys:
             if not key.startswith(prefix):
                 continue
             if key.startswith(prefix + "eh_proj.") and key != eh_proj_weight_key:
@@ -361,6 +366,7 @@ def verify_layer78_export(save_dir: str, mtp_idx: int) -> None:
                 prefix + "hnorm.weight",
                 prefix + "input_layernorm.weight",
                 prefix + "post_attention_layernorm.weight",
+                prefix + "shared_head.norm.weight",
             }:
                 dtype_summary[key] = f.get_tensor(key).dtype
 
@@ -373,10 +379,26 @@ def verify_layer78_export(save_dir: str, mtp_idx: int) -> None:
     for key, dtype in dtype_summary.items():
         assert dtype == torch.bfloat16, f"Expected {key} to be bf16, got {dtype}"
 
-    print("[verify] PASSED - layer 78 export keeps eh_proj/norm weights in bf16 only.")
+    quant_config = json.loads((Path(save_dir) / "config.json").read_text())[
+        "quantization_config"
+    ]
+    assert not any(key.startswith("mtp.") for key in keys)
+    assert prefix + "shared_head.norm.weight" in keys
+    assert match_targets(prefix + "eh_proj", model.mtp.eh_proj, quant_config["ignore"])
+    for suffix, bits in (("self_attn.q_a_proj", 8), ("mlp.experts.0.gate_proj", 4)):
+        name = prefix + suffix
+        assert name + ".weight_scale" in keys
+        module = model.get_submodule(name)
+        assert any(
+            scheme["weights"]["num_bits"] == bits
+            and match_targets(name, module, scheme["targets"])
+            for scheme in quant_config["config_groups"].values()
+        )
 
 
-def run_glm5_mtp_quant(tokenizer_path: str | None, save_dir: str | None) -> None:
+def run_glm5_mtp_quant(
+    tokenizer_path: str | None, save_dir: str | None, *, use_gptq: bool = False
+) -> None:
     seq_len = 64
     n_samples = 8
 
@@ -407,43 +429,68 @@ def run_glm5_mtp_quant(tokenizer_path: str | None, save_dir: str | None) -> None
             n=n_samples,
         )
 
-        recipe = GPTQModifier(
-            targets="Linear",
-            scheme="W8A8",
-            ignore=[
-                "re:^mtp\\.eh_proj$",
-                "re:.*mlp.gate$",
-                "re:.*embed_tokens$",
-                "re:.*indexer.*",
-                "lm_head",
+        common_ignores = [
+            r"re:.*\.eh_proj$",
+            "re:.*mlp.gate$",
+            "re:.*embed_tokens$",
+            "re:.*indexer.*",
+            "lm_head",
+        ]
+        modifier_type = GPTQModifier if use_gptq else QuantizationModifier
+        attention_projections = "q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj|o_proj"
+        targets_by_bits = {
+            4: [r"re:.*mlp\.experts\..*\.(gate|up|down)_proj$"],
+            8: [
+                rf"re:.*self_attn\.({attention_projections})$",
+                r"re:.*mlp\.(gate|up|down)_proj$",
+                r"re:.*mlp\.shared_experts\.(gate|up|down)_proj$",
             ],
+        }
+        recipe = modifier_type(
+            config_groups={
+                f"w{bits}a8": QuantizationScheme(
+                    targets=targets,
+                    weights=QuantizationArgs(
+                        num_bits=bits,
+                        type="int",
+                        strategy="channel",
+                        observer="imatrix_mse",
+                        observer_kwargs={"strict": True, "grid": 4},
+                    ),
+                    input_activations=QuantizationArgs(
+                        num_bits=8, type="int", strategy="token", dynamic=True
+                    ),
+                )
+                for bits, targets in targets_by_bits.items()
+            },
+            ignore=common_ignores,
         )
 
         print("\n[oneshot] Starting quantization ...")
-        oneshot(
+        GlmMoeDsaOneshot(
             model=model,
             dataset=ds,
             recipe=recipe,
             max_seq_length=seq_len,
             num_calibration_samples=n_samples,
             batch_size=1,
-        )
+            pipeline="independent",
+            moe_calibrate_all_experts=True,
+        )()
         print("[oneshot] Done.")
 
         verify_mtp_quantized(model)
 
-        if save_dir:
-            quant_dir = save_dir.rstrip("/") + "-W8A8-GPTQ"
-            print(f"\n[save] Saving quantized model to {quant_dir} ...")
-            model.save_pretrained(quant_dir, save_compressed=True)
-            tokenizer.save_pretrained(quant_dir)
-            verify_layer78_export(quant_dir, config.num_hidden_layers)
-            print(f"[save] Done -> {quant_dir}")
+        quant_dir = save_dir.rstrip("/") + "-WNA8" if save_dir else f"{tmpdir}/quant"
+        model.save_pretrained(quant_dir, save_compressed=True)
+        tokenizer.save_pretrained(quant_dir)
+        verify_mtp_export(quant_dir, model)
 
 
 @pytest.mark.regression
-def test_glm5_mtp_quantization_pipeline():
-    run_glm5_mtp_quant(tokenizer_path=None, save_dir=None)
+@pytest.mark.parametrize("use_gptq", [False, True], ids=["rtn", "gptq"])
+def test_glm5_mtp_quantization_pipeline(use_gptq):
+    run_glm5_mtp_quant(tokenizer_path=None, save_dir=None, use_gptq=use_gptq)
 
 
 def main(tokenizer_path: str | None, save_dir: str | None) -> None:

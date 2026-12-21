@@ -5,13 +5,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Sequence
 
-from compressed_tensors.utils import match_named_modules
 from loguru import logger
 from torch import nn
 
 from llmcompressor.utils.pytorch.module import infer_sequential_targets
 
-from .helpers import Subgraph, trace_subgraphs
+from .helpers import (
+    Subgraph,
+    _match_sequential_targets,
+    find_modules_outside_subgraphs,
+    get_sequential_ancestors,
+    trace_subgraphs,
+)
 
 __all__ = ["SequentialExecutionPlan", "trace_sequential_plan"]
 
@@ -23,6 +28,7 @@ class SequentialExecutionPlan:
     subgraphs: tuple[Subgraph, ...]
     target_names: tuple[str, ...]
     target_subgraph_indices: tuple[int, ...]
+    persistent_module_names: tuple[str, ...] = ()
 
     def target_name(self, subgraph_index: int) -> str | None:
         try:
@@ -51,25 +57,22 @@ def trace_sequential_plan(
         list(tracing_ignore),
         targets_per_subgraph,
     )
-    matched_names = {}
-    for name, module in match_named_modules(model, patterns):
-        matched_names.setdefault(module, name)
+    matched_names = _match_sequential_targets(model, patterns)
     matched = set(matched_names)
     target_names = []
     target_indices = []
     covered_modules = set()
     for index, subgraph in enumerate(subgraphs):
-        covered_modules.update(subgraph.submodules(model))
-        targets = [
-            module
-            for module in subgraph.submodules(model, recurse=False)
-            if module in matched
-        ]
-        if not targets:
-            continue
-        for target in targets:
-            target_names.append(matched_names[target])
-            target_indices.append(index)
+        subgraph_targets = set()
+        for node in subgraph.graph.nodes:
+            if node.op != "call_module":
+                continue
+            module = model.get_submodule(node.target)
+            covered_modules.update(module.modules())
+            if module in matched and module not in subgraph_targets:
+                target_names.append(matched_names[module])
+                target_indices.append(index)
+                subgraph_targets.add(module)
 
     uncovered_target_names = [
         name for module, name in matched_names.items() if module not in covered_modules
@@ -92,8 +95,15 @@ def trace_sequential_plan(
 
     if not target_names:
         raise ValueError("Sequential tracing did not produce any target subgraphs")
+    ancestors = get_sequential_ancestors(model, matched)
+    persistent_module_names = tuple(
+        name
+        for name, module in find_modules_outside_subgraphs(model, subgraphs).items()
+        if module not in ancestors and module._parameters
+    )
     return SequentialExecutionPlan(
         subgraphs=tuple(subgraphs),
         target_names=tuple(target_names),
         target_subgraph_indices=tuple(target_indices),
+        persistent_module_names=persistent_module_names,
     )

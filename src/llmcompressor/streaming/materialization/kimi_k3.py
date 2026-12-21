@@ -31,9 +31,26 @@ _PACKED_SUFFIX = ".weight_packed"
 _SCALE_SUFFIX = ".weight_scale"
 _EXPERT_MARKER = ".block_sparse_moe.experts."
 _KDA_A_LOG_SUFFIX = ".self_attn.A_log"
+_EXPERT_PROJECTIONS = {"w1": "gate_proj", "w2": "down_proj", "w3": "up_proj"}
+_RAW_EXPERT_PROJECTIONS = {value: key for key, value in _EXPERT_PROJECTIONS.items()}
+_EXPERT_PREFIX = r"^language_model\.model\.layers\.[0-9]+\.block_sparse_moe\.experts\."
 
 
-def _logical_name(raw_name: str) -> str:
+def _rename_expert_projection(name: str, projections: Mapping[str, str]) -> str:
+    prefix, marker, expert_path = name.partition(_EXPERT_MARKER)
+    if not marker:
+        return name
+    expert, separator, projection_path = expert_path.partition(".")
+    projection, suffix, attribute = projection_path.partition(".")
+    return (
+        f"{prefix}{marker}{expert}{separator}"
+        f"{projections.get(projection, projection)}{suffix}{attribute}"
+    )
+
+
+def _logical_name(raw_name: str, linearized_expert_names: bool) -> str:
+    if linearized_expert_names:
+        raw_name = _rename_expert_projection(raw_name, _EXPERT_PROJECTIONS)
     if raw_name.endswith(_PACKED_SUFFIX):
         return f"{raw_name.removesuffix(_PACKED_SUFFIX)}.weight"
     return raw_name
@@ -42,10 +59,14 @@ def _logical_name(raw_name: str) -> str:
 class KimiK3WeightSource(CheckpointWeightSource):
     """Expose K3 raw names using the model's logical parameter names."""
 
-    def __init__(self, checkpoint: str | Path):
+    def __init__(
+        self, checkpoint: str | Path, *, linearized_expert_names: bool = False
+    ):
         self._source = SafetensorsWeightSource(checkpoint)
         raw_names = tuple(self._source.tensor_names())
-        self._logical_to_raw = {_logical_name(name): name for name in raw_names}
+        self._logical_to_raw = {
+            _logical_name(name, linearized_expert_names): name for name in raw_names
+        }
         if len(self._logical_to_raw) != len(raw_names):
             raise ValueError(
                 "Kimi K3 checkpoint key normalization produced duplicate "
@@ -112,6 +133,11 @@ class KimiK3WeightSource(CheckpointWeightSource):
 class KimiK3WeightMaterializer(WeightMaterializer):
     """Materialize K3 checkpoint layouts into model-compatible weights."""
 
+    raw_expert_target = rf"re:{_EXPERT_PREFIX}[0-9]+\.w[123]$"
+    linearized_expert_target = (
+        rf"re:{_EXPERT_PREFIX}[0-9]+\.(?:{'|'.join(_EXPERT_PROJECTIONS.values())})$"
+    )
+
     _FP4_TABLE = torch.tensor(
         (
             0.0,
@@ -139,6 +165,7 @@ class KimiK3WeightMaterializer(WeightMaterializer):
         *,
         fp4_block_size: int = 32,
         kda_num_heads: int | None = None,
+        linearized_expert_names: bool = False,
     ):
         if fp4_block_size <= 0:
             raise ValueError("Kimi K3 fp4_block_size must be positive")
@@ -150,19 +177,31 @@ class KimiK3WeightMaterializer(WeightMaterializer):
             raise ValueError("Kimi K3 kda_num_heads must be a positive integer")
         self.fp4_block_size = fp4_block_size
         self.kda_num_heads = kda_num_heads
+        self.linearized_expert_names = linearized_expert_names
 
     def configuration(self) -> Mapping[str, Any]:
         return {
             "fp4_block_size": self.fp4_block_size,
             "kda_num_heads": self.kda_num_heads,
-            "key_layout": "kimi-k3-weight-packed-weight-scale",
+            "key_layout": (
+                "kimi-k3-linearized-experts"
+                if self.linearized_expert_names
+                else "kimi-k3-weight-packed-weight-scale"
+            ),
             "fp4_layout": "e2m1-low-nibble-first",
             "scale_layout": "ue8m0",
             "routed_expert_loading": "resident-decoder-layer",
         }
 
     def create_source(self, checkpoint: str) -> CheckpointWeightSource:
-        return KimiK3WeightSource(checkpoint)
+        return KimiK3WeightSource(
+            checkpoint, linearized_expert_names=self.linearized_expert_names
+        )
+
+    def output_tensor_name(self, tensor_name: str) -> str:
+        if self.linearized_expert_names:
+            return _rename_expert_projection(tensor_name, _RAW_EXPERT_PROJECTIONS)
+        return tensor_name
 
     def output_config_updates(self) -> Mapping[str, Any]:
         # The output is still loaded by the K3 checkpoint's remote model code.
@@ -175,6 +214,25 @@ class KimiK3WeightMaterializer(WeightMaterializer):
         # the new root WNA8 config; retaining the nested source entry would leave
         # two contradictory storage contracts in config.json.
         updated = dict(config)
+        quantization = updated.get("quantization_config")
+        if self.linearized_expert_names and isinstance(quantization, Mapping):
+            updated["quantization_config"] = {
+                **quantization,
+                "config_groups": {
+                    name: {
+                        **group,
+                        "targets": [
+                            self.raw_expert_target
+                            if target == self.linearized_expert_target
+                            else _rename_expert_projection(
+                                target, _RAW_EXPERT_PROJECTIONS
+                            )
+                            for target in group["targets"]
+                        ],
+                    }
+                    for name, group in quantization.get("config_groups", {}).items()
+                },
+            }
         text_config = updated.get("text_config")
         if isinstance(text_config, Mapping):
             text_config = dict(text_config)

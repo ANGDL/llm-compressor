@@ -1,11 +1,15 @@
 import ast
 import re
 from pathlib import Path
+from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
 from compressed_tensors.utils.match import match_name, match_named_modules
 from transformers import PretrainedConfig
+
+from llmcompressor.utils.fusion_backend import native_kda_workspace_bytes
 
 SCRIPT_PATH = Path(__file__).parents[2] / "examples/multimodal_vision/glm5_next_wNa8.py"
 STREAMING_SCRIPT_PATH = (
@@ -14,7 +18,10 @@ STREAMING_SCRIPT_PATH = (
 
 # Keep in sync with the example's own constants via the AST loader below.
 WANTED_NAMES = {
+    "preprocess_calibration",
     "_config_value",
+    "_native_kda_runtime_bytes",
+    "_resolve_kda_backend",
     "build_ignores",
     "_glm5_next_runtime_name_aliases",
     "_runtime_portable_pattern",
@@ -75,12 +82,45 @@ def _load_script_namespace(script_path: Path = SCRIPT_PATH) -> dict:
         ):
             body.append(node)
 
-    namespace = {"re": re, "torch": torch, "match_name": match_name}
+    namespace = {
+        "Any": Any,
+        "re": re,
+        "torch": torch,
+        "match_name": match_name,
+        "native_kda_workspace_bytes": native_kda_workspace_bytes,
+    }
     exec(
         compile(ast.Module(body=body, type_ignores=[]), str(script_path), "exec"),
         namespace,
     )
     return namespace
+
+
+@pytest.mark.unit
+def test_streaming_calibration_routes_tokenizer_options_to_processor():
+    namespace = _load_script_namespace(STREAMING_SCRIPT_PATH)
+    messages = [{"role": "user", "content": "image and text"}]
+    namespace["build_calibration_messages"] = Mock(return_value=messages)
+    processor = Mock()
+    processor.apply_chat_template.return_value = {"input_ids": [1, 2, 3]}
+    result = namespace["preprocess_calibration"](
+        {"image": "image"},
+        0,
+        processor=processor,
+        text_examples=[],
+        max_sequence_length=8192,
+    )
+    assert result == {"input_ids": [1, 2, 3]}
+    processor.apply_chat_template.assert_called_once_with(
+        messages,
+        tokenize=True,
+        return_dict=True,
+        processor_kwargs={
+            "padding": False,
+            "max_length": 8192,
+            "truncation": True,
+        },
+    )
 
 
 @pytest.mark.unit
@@ -139,13 +179,63 @@ def test_streaming_kda_ignores_accept_unwrapped_text_config(as_dict):
 
 
 @pytest.mark.unit
+def test_streaming_kda_backend_adapts_to_sequence_workspace():
+    namespace = _load_script_namespace(STREAMING_SCRIPT_PATH)
+    estimate = namespace["_native_kda_runtime_bytes"]
+    resolve = namespace["_resolve_kda_backend"]
+    config = {"text_config": {"linear_attn_config": {"num_heads": 64, "head_dim": 128}}}
+    short = estimate(config, 8192)
+    long = estimate(config, 200_000)
+    usable = 90 * 2**30
+
+    assert short < usable < long
+    assert (
+        resolve(
+            "auto",
+            required_bytes=short,
+            usable_bytes=usable,
+            fusion_available=False,
+            fla_available=False,
+        )
+        == "auto"
+    )
+    assert (
+        resolve(
+            "auto",
+            required_bytes=long,
+            usable_bytes=usable,
+            fusion_available=False,
+            fla_available=True,
+        )
+        == "torch"
+    )
+    assert (
+        resolve(
+            "auto",
+            required_bytes=long,
+            usable_bytes=usable,
+            fusion_available=True,
+            fla_available=True,
+        )
+        == "fusion"
+    )
+    with pytest.raises(RuntimeError, match="state-preserving torch window"):
+        resolve(
+            "default",
+            required_bytes=long,
+            usable_bytes=usable,
+            fusion_available=False,
+            fla_available=True,
+        )
+
+
+@pytest.mark.unit
 def test_streaming_w8a8_targets_exclude_kda_but_keep_dsa_and_mlp():
     tree = ast.parse(STREAMING_SCRIPT_PATH.read_text(encoding="utf-8"))
     main = next(
         node
         for node in tree.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name == "main"
+        if isinstance(node, ast.FunctionDef) and node.name == "main"
     )
     targets = next(
         ast.literal_eval(node.value)
@@ -272,8 +362,12 @@ def test_w8a8_targets_group_repeated_suffixes_compactly():
 
     target = namespace["build_glm5_next_w8a8_targets"](model, [])[0]
     assert len(target) < 300
-    assert match_name("model.language_model.layers.0.mlp.shared_experts.up_proj", target)
-    assert match_name("language_model.model.layers.11.mlp.shared_experts.up_proj", target)
+    assert match_name(
+        "model.language_model.layers.0.mlp.shared_experts.up_proj", target
+    )
+    assert match_name(
+        "language_model.model.layers.11.mlp.shared_experts.up_proj", target
+    )
 
 
 @pytest.mark.unit
@@ -302,7 +396,25 @@ def test_ignore_inference_skips_packed_auxiliary_tensors():
     assert "model.language_model.layers.0.mlp.gate_proj" not in ignores
     assert "model.language_model.layers.3.mlp.experts.0.gate_proj" not in ignores
     assert not [
-        name
-        for name in ignores
-        if ".mlp.experts." in name or ".mlp.gate_proj" in name
+        name for name in ignores if ".mlp.experts." in name or ".mlp.gate_proj" in name
     ], ignores
+
+
+@pytest.mark.unit
+def test_streaming_glm5_example_exposes_ep_and_gptq_controls():
+    source = STREAMING_SCRIPT_PATH.read_text(encoding="utf-8")
+
+    for option in (
+        "--expert-parallel-devices",
+        "--expert-parallel-token-budget",
+        "--use-gptq-quantization",
+        "--propagate-error",
+        "--async-save",
+    ):
+        assert option in source
+
+    assert "GPTQModifier if args.use_gptq_quantization" in source
+    assert "expert_parallel_devices=args.expert_parallel_devices" in source
+    assert "expert_parallel_token_budget=args.expert_parallel_token_budget" in source
+    assert "async_save=args.async_save" in source
+    assert "propagate_error=args.propagate_error" in source

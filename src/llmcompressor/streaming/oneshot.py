@@ -17,11 +17,25 @@ from torch import nn
 from llmcompressor.recipe import Recipe
 from llmcompressor.utils.dev import resolve_execution_device
 
+from ._cleanup import cleanup_successful_work_dir
+from .artifacts import fingerprint_checkpoint
+from .checkpoint import with_work_directory_lock
 from .collect import collect_calibration_statistics
-from .finalize import finalize_streaming_checkpoint
-from .materialization import StreamingDTypePolicy, WeightMaterializer
+from .execution import (
+    fingerprint_streaming_value,
+    fingerprint_streaming_values,
+    freeze_calibration_inputs,
+    streaming_configuration,
+)
+from .finalize import finalize_streaming_checkpoint, validate_published_output
+from .materialization import (
+    CastWeightMaterializer,
+    StreamingDTypePolicy,
+    WeightMaterializer,
+)
 from .output import build_quantization_config
-from .quantize import quantize_streaming
+from .quantize import _scheme_fingerprint, quantize_streaming
+from .statistics import CandidateStatisticsCache
 
 __all__ = ["streaming_oneshot"]
 
@@ -43,7 +57,7 @@ def _directory_bytes(path: Path) -> int:
 def _resource_summary(device: torch.device, path: Path) -> str:
     rss_kib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     gpu_peak = (
-        torch.cuda.max_memory_allocated(device)
+        torch.get_device_module(device).max_memory_allocated(device)
         if device.type == "cuda"
         else 0
     )
@@ -54,6 +68,7 @@ def _resource_summary(device: torch.device, path: Path) -> str:
     )
 
 
+@with_work_directory_lock
 def _streaming_oneshot_from_boundaries(
     *,
     model_factory: Callable[..., nn.Module],
@@ -84,24 +99,98 @@ def _streaming_oneshot_from_boundaries(
     seed: int | None = None,
     validate_config: bool = True,
     pack_to_int8: bool = True,
+    statistics_cache: CandidateStatisticsCache | None = None,
+    candidate_config: Any | None = None,
+    prefix_fingerprint: str = "",
+    overwrite_output: bool = False,
 ) -> Path:
     """Run collect, quantize, and finalize with resumable intermediates."""
-    work = Path(work_dir)
+    work = Path(work_dir).expanduser()
+    output = Path(output_dir).expanduser()
+    resolved_work = work.resolve()
+    resolved_output = output.resolve()
+    resolved_checkpoint = Path(checkpoint).expanduser().resolve()
+    if resolved_work.is_relative_to(resolved_output) or resolved_output.is_relative_to(
+        resolved_work
+    ):
+        raise ValueError("work_dir and output_dir must use separate directories")
+    if resolved_work.is_relative_to(
+        resolved_checkpoint
+    ) or resolved_checkpoint.is_relative_to(resolved_work):
+        raise ValueError("work_dir and checkpoint must use separate directories")
+    if statistics_cache is not None:
+        cache_root = statistics_cache.root.resolve()
+        if (
+            cache_root.is_relative_to(resolved_work)
+            or resolved_work.is_relative_to(cache_root)
+            or cache_root.is_relative_to(resolved_output)
+        ):
+            raise ValueError("Statistics cache must be separate from work/output")
     artifact_dir = work / "artifacts"
     staging_dir = work / "staging"
-    output = Path(output_dir)
     device = torch.device(device)
     dtype_policy = dtype_policy or StreamingDTypePolicy.for_quantized_modules(
         target_dtype, schemes
     )
-    if output.exists() and (output / "FINALIZED").is_file():
-        logger.info(
-            f"streaming finalize: resume hit, output already complete: {output}"
+    if resolved_output.is_relative_to(
+        resolved_checkpoint
+    ) or resolved_checkpoint.is_relative_to(resolved_output):
+        raise ValueError("output_dir and checkpoint must use separate directories")
+    reuse = (output / "FINALIZED").is_file() and not overwrite_output
+    if output.exists() and any(output.iterdir()) and not (overwrite_output or reuse):
+        raise FileExistsError(f"Refusing to overwrite existing output: {output}")
+    materializer = materializer or CastWeightMaterializer()
+    batches = (
+        calibration_batches() if callable(calibration_batches) else calibration_batches
+    )
+    if reuse:
+        inputs = fingerprint_streaming_values(enumerate(batches))
+    else:
+        # Use the snapshot as boundary zero so one-shot iterators are read once.
+        calibration_batches = freeze_calibration_inputs(
+            batches, work / "inputs", traced=False
         )
+        inputs = calibration_batches.fingerprint
+
+    def callable_name(fn):
+        if fn is None:
+            return None
+        return (
+            getattr(fn, "__module__", type(fn).__module__),
+            getattr(fn, "__qualname__", type(fn).__qualname__),
+        )
+
+    request_fingerprint = fingerprint_streaming_value(
+        {
+            "source": fingerprint_checkpoint(checkpoint).content_fingerprint,
+            "dataset": (dataset_fingerprint, inputs, num_samples, max_seq_length, seed),
+            "recipe": recipe,
+            "targets": tuple(targets),
+            "algorithms": sorted(algorithms),
+            "scheme": _scheme_fingerprint(
+                schemes,
+                use_gptq=use_gptq,
+                blocksize=blocksize,
+                dampening_frac=dampening_frac,
+                pack_to_int8=pack_to_int8,
+            ),
+            "materializer": materializer.manifest_info(
+                target_dtype=target_dtype, dtype_policy=dtype_policy
+            ),
+            "factory": callable_name(model_factory),
+            "model": streaming_configuration((model_args, model_kwargs)),
+            "selector": callable_name(target_module_selector),
+            "forward": callable_name(forward_target),
+            "candidate": candidate_config,
+            "prefix": prefix_fingerprint,
+        }
+    )
+    if reuse:
+        validate_published_output(output, request_fingerprint)
         return output
 
     if device.type == "cuda":
-        torch.cuda.reset_peak_memory_stats(device)
+        torch.get_device_module(device).reset_peak_memory_stats(device)
     started = time.monotonic()
     logger.info(f"streaming collect: starting {len(targets)} sequential targets")
     collect_calibration_statistics(
@@ -109,6 +198,7 @@ def _streaming_oneshot_from_boundaries(
         checkpoint=str(checkpoint),
         artifact_dir=str(artifact_dir),
         calibration_batches=calibration_batches,
+        boundary_store=calibration_batches.store,
         targets=targets,
         recipe=recipe,
         dataset_fingerprint=dataset_fingerprint,
@@ -125,6 +215,9 @@ def _streaming_oneshot_from_boundaries(
         num_samples=num_samples,
         max_seq_length=max_seq_length,
         seed=seed,
+        statistics_cache=statistics_cache,
+        candidate_config=candidate_config,
+        prefix_fingerprint=prefix_fingerprint,
     )
     logger.info(
         f"streaming collect: completed in {time.monotonic() - started:.2f}s; "
@@ -164,11 +257,14 @@ def _streaming_oneshot_from_boundaries(
         materializer=materializer,
         validate_config=validate_config,
         recipe_yaml=_serialize_recipe(recipe),
+        request_fingerprint=request_fingerprint,
+        overwrite_output=overwrite_output,
     )
     logger.info(
         f"streaming finalize: completed in {time.monotonic() - started:.2f}s; "
         f"{_resource_summary(device, result)}"
     )
+    cleanup_successful_work_dir(work)
     return result
 
 
@@ -213,9 +309,18 @@ def streaming_oneshot(
     validate_config: bool = True,
     checkpoint_progress: bool = False,
     overwrite_output: bool = False,
-    async_save: bool = False,
+    async_save: bool | None = None,
     pack_to_int8: bool = True,
     finalize_only: bool = False,
+    sequential_targets: Sequence[str] | str | None = None,
+    sequential_targets_per_subgraph: int = 1,
+    expert_parallel_devices: Sequence[torch.device | str] | None = None,
+    expert_parallel_token_budget: str | int = "auto",
+    propagate_error: bool | None = None,
+    statistics_cache: CandidateStatisticsCache | None = None,
+    candidate_config: Any | None = None,
+    prefix_fingerprint: str = "",
+    processor_identity: Any = None,
 ) -> Path:
     """Run resumable streaming PTQ.
 
@@ -228,14 +333,62 @@ def streaming_oneshot(
     two values per INT8 immediately before checkpoint I/O. Set
     ``pack_to_int8=False`` to retain the legacy unpacked layout.
 
+    Normal pretrained expert-parallel runs default to ``async_save=True``.
+    Set ``async_save=False`` to write shards synchronously.
+
+    GPTQ pretrained runs with expert collections automatically use the same
+    fine-grained ``Linear`` target policy as
+    ``oneshot(..., pipeline="sequential", sequential_targets="Linear")`` unless
+    ``sequential_targets`` is supplied. This lets GPTQ release each module's
+    Hessian at its sequential boundary, which is required for large MoE layers.
+    ``sequential_targets_per_subgraph`` controls how many consecutive traced
+    targets share one streaming lifecycle; automatic GPTQ MoE runs use up to eight
+    expert owners per device.
+
+    ``expert_parallel_devices`` enables single-process expert parallelism on an
+    explicit ordered list of CUDA devices. The first device must match ``device``.
+    Routed expert weights and Hessians stay on their owner device; attention,
+    routing and shared model state use the first device. The initial adapter
+    supports one GPTQModifier or QuantizationModifier.
+
+    ``expert_parallel_token_budget`` sets an optional per-owner routed token
+    ceiling. ``"auto"`` derives independent capacities from device memory,
+    target shapes and modifier workspaces. It does not change ``batch_size``.
+
+    ``propagate_error`` chooses the outputs passed to the next target for a
+    single RTN/GPTQ recipe: ``False`` reuses calibration outputs, ``True`` runs
+    a second forward after modifier update. ``None`` follows modifier contracts:
+    RTN reuses outputs, GPTQ recomputes them, with or without expert parallelism.
+    RTN explicit ``True`` is downgraded to ``False`` with a warning because RTN
+    compresses weights after the propagation pass. Propagation uses the existing
+    streaming execution precision; this option does not add fake-quant QDQ to
+    the second pass.
+
+    Reusing a published output requires the same request and replayable
+    calibration inputs. Both frontends re-read batches to verify their content.
+    Use ``overwrite_output=True`` to intentionally replace an old publication.
+
     Set ``finalize_only=True`` to validate and publish completed direct-writer
     shards after a previous normal-mode run failed during finalization.
+
+    After successful publication, temporary artifacts are removed in every mode,
+    including checkpoint-progress mode. Failed runs retain their work directory
+    for recovery. Unrelated files in an explicit work directory are preserved.
     """
     device = resolve_execution_device(device)
     if work_dir is None:
         output = Path(output_dir).expanduser()
         work_dir = output.with_name(f"{output.name}.streaming-work")
     if model is not None:
+        if (
+            statistics_cache is not None
+            or candidate_config is not None
+            or prefix_fingerprint
+        ):
+            raise ValueError(
+                "Candidate statistics reuse requires explicit fixed boundaries; "
+                "use evaluate_streaming_candidates or boundary-mode streaming_oneshot"
+            )
         if checkpoint is not None or calibration_batches is not None:
             raise ValueError(
                 "Pass either model/dataset or checkpoint/calibration_batches, not both"
@@ -272,12 +425,35 @@ def streaming_oneshot(
             async_save=async_save,
             pack_to_int8=pack_to_int8,
             finalize_only=finalize_only,
+            sequential_targets=sequential_targets,
+            sequential_targets_per_subgraph=sequential_targets_per_subgraph,
+            expert_parallel_devices=expert_parallel_devices,
+            expert_parallel_token_budget=expert_parallel_token_budget,
+            propagate_error=propagate_error,
+            processor_identity=processor_identity,
         )
 
     if async_save:
         raise ValueError("async_save currently requires pretrained mode")
+    if propagate_error is not None:
+        raise ValueError("propagate_error currently requires pretrained mode")
+    if expert_parallel_devices is not None:
+        raise ValueError("expert_parallel_devices currently requires pretrained mode")
+    if expert_parallel_token_budget != "auto":
+        raise ValueError("expert_parallel_token_budget requires expert parallel mode")
     if finalize_only:
         raise ValueError("finalize_only currently requires pretrained mode")
+    if sequential_targets is not None:
+        raise ValueError("sequential_targets currently requires pretrained mode")
+    if sequential_targets_per_subgraph != 1:
+        raise ValueError(
+            "sequential_targets_per_subgraph currently requires pretrained mode"
+        )
+    if processor_identity is not None:
+        raise ValueError(
+            "Boundary mode records processor identity in candidate_config; "
+            "processor_identity requires pretrained mode"
+        )
 
     required = {
         "model_factory": model_factory,
@@ -297,6 +473,7 @@ def streaming_oneshot(
         checkpoint=checkpoint,
         output_dir=output_dir,
         work_dir=work_dir,
+        overwrite_output=overwrite_output,
         calibration_batches=calibration_batches,
         targets=targets,
         recipe=recipe,
@@ -319,4 +496,7 @@ def streaming_oneshot(
         seed=seed,
         validate_config=validate_config,
         pack_to_int8=pack_to_int8,
+        statistics_cache=statistics_cache,
+        candidate_config=candidate_config,
+        prefix_fingerprint=prefix_fingerprint,
     )

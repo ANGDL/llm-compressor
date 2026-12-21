@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import sys
 import warnings
-from collections import defaultdict
+from collections import UserDict, defaultdict
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields, is_dataclass
+from functools import lru_cache
 from typing import Any, Generator
 from weakref import WeakKeyDictionary
 
@@ -35,6 +37,43 @@ class IntermediateValue:
 IntermediateValues = dict[str, IntermediateValue]
 
 
+@lru_cache(maxsize=None)
+def _supports_record_stream(device: torch.device) -> bool:
+    # record_stream only exists on devices with stream-ordered allocators
+    # (CUDA and similar accelerators); on others such as MPS it raises
+    try:
+        torch.zeros(1, device=device).record_stream(torch.Stream(device=device))
+    except (RuntimeError, NotImplementedError):
+        return False
+    return True
+
+
+def _onload_device_types(intermediates: Iterable[IntermediateValue]) -> set[str]:
+    """Collect target device types in one scan of a batch collection.
+
+    Repeated root entries are visited once per scan. The memo is intentionally local:
+    cache entries and their nested values may be mutated between prefetch passes.
+    """
+    devices = set()
+    stack = list({id(root): root for root in intermediates}.values())
+    while stack:
+        node = stack.pop()
+        if isinstance(node, IntermediateValue):
+            if node.device is not None:
+                devices.add(node.device)
+            # Tensor leaves have no nested IntermediateValues. Avoid another
+            # stack entry and container/dataclass checks for every tensor.
+            if not isinstance(node.value, torch.Tensor):
+                stack.append(node.value)
+        elif isinstance(node, (list, tuple)):
+            stack.extend(node)
+        elif isinstance(node, dict):
+            stack.extend(node.values())
+        elif is_dataclass(node):
+            stack.extend(getattr(node, f.name) for f in fields(node))
+    return {device.type for device in devices}
+
+
 class IntermediatesCache:
     """
     Cache which stores intermediate values (activations) produced by batched, sequential
@@ -61,6 +100,7 @@ class IntermediatesCache:
     ):
         self.batch_intermediates = batch_intermediates or []
         self.offload_device = offload_device
+        self._prefetch_stream = None
 
     @classmethod
     def empty(cls, num_batches: int, offload_device: torch.device):
@@ -182,6 +222,19 @@ class IntermediatesCache:
         intermediates = {k: self._offload_value(v, device) for k, v in values.items()}
         self.batch_intermediates[batch_index].update(intermediates)
 
+    def transfer(self, src: "IntermediatesCache", batch_index: int):
+        """
+        Copy all entries from src into this cache for the given batch,
+        sharing the raw IntermediateValue objects without onloading or
+        offloading
+
+        :param src: source cache to copy entries from
+        :param batch_index: index of batch whose values will be copied
+        """
+        self.batch_intermediates[batch_index].update(
+            src.batch_intermediates[batch_index]
+        )
+
     def delete(self, batch_index: int, consumed_names: list[str] | None = None):
         """
         Delete values from the cache
@@ -268,6 +321,19 @@ class IntermediatesCache:
         if num_batches == 0:
             return
 
+        # The prefetch thread submits device ops concurrently with the main
+        # thread. Only CPU and CUDA ops are safe to submit that way; backends
+        # without thread-safe op submission (MPS) can crash the process, so
+        # batches targeting them are fetched synchronously instead.
+        onload_types = _onload_device_types(
+            intermediate
+            for intermediates in self.batch_intermediates
+            for intermediate in intermediates.values()
+        )
+        if not onload_types <= {"cpu", "cuda"}:
+            yield from self.iter(input_names)
+            return
+
         # Create a dedicated CUDA stream for H2D transfers so they run on a
         # separate stream from the main thread's compute stream. Without this,
         # both threads default to the null stream (stream 0) which serializes
@@ -280,13 +346,17 @@ class IntermediatesCache:
         stream_type = getattr(backend, "Stream", None)
         event_type = getattr(backend, "Event", None)
         current_stream = getattr(backend, "current_stream", None)
-        h2d_stream = (
-            stream_type()
-            if stream_type is not None
+        if (
+            current_accelerator_type() == "cuda"
+            and stream_type is not None
             and event_type is not None
             and current_stream is not None
-            else None
-        )
+        ):
+            if self._prefetch_stream is None:
+                self._prefetch_stream = stream_type()
+            h2d_stream = self._prefetch_stream
+        else:
+            h2d_stream = None
 
         def _fetch_and_record(batch_index):
             event = None
@@ -314,7 +384,9 @@ class IntermediatesCache:
                 # Make the main CUDA stream wait for the background H2D copy
                 # before any GPU kernel consumes the prefetched tensors
                 if event is not None:
-                    current_stream().wait_event(event)
+                    compute_stream = current_stream()
+                    compute_stream.wait_event(event)
+                    self._record_stream(current, compute_stream)
                 yield current
 
     def __iter__(self) -> Generator[Any, None, None]:
@@ -322,6 +394,25 @@ class IntermediatesCache:
 
     def __len__(self) -> int:
         return len(self.batch_intermediates)
+
+    @classmethod
+    def _record_stream(cls, value: Any, stream: torch.Stream) -> None:
+        """Keep prefetched tensors alive until their compute-stream work completes."""
+        match value:
+            case torch.Tensor():
+                if value.device == stream.device and _supports_record_stream(
+                    stream.device
+                ):
+                    value.record_stream(stream)
+            case list() | tuple():
+                for item in value:
+                    cls._record_stream(item, stream)
+            case dict():
+                for item in value.values():
+                    cls._record_stream(item, stream)
+            case _ if is_dataclass(value):
+                for field in fields(value):
+                    cls._record_stream(getattr(value, field.name), stream)
 
     @classmethod
     def _onload_value(cls, intermediate: IntermediateValue) -> Any:
@@ -407,6 +498,10 @@ class IntermediatesCache:
                     value=tuple(cls._offload_value(v, **kwargs) for v in value),
                     device=None,
                 )
+            case UserDict():
+                # kept by reference: Gemma4 decoder layers share kv states by writing
+                # into this dict in place, so later subgraphs must get the same object
+                return IntermediateValue(value=value, device=None)
             case dict():
                 return IntermediateValue(
                     value={

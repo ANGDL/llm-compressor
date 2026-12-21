@@ -9,19 +9,29 @@ block is a regular DSA+MoE decoder without the main-stack mHC connections.
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import os
 import re
 import types
+from collections.abc import Mapping
+from dataclasses import fields
+from math import ceil
+from threading import get_ident
 
 import torch
+from loguru import logger
 from safetensors import safe_open
 from torch import nn
+from torch.fx._symbolic_trace import is_fx_tracing
 
 from llmcompressor.utils.fusion_backend import (
+    available_runtime_workspace_bytes,
     fusion_kda_adapter,
+    native_kda_workspace_bytes,
     require_fusion_provider,
     select_kda_backend,
+    windowed_native_kda_adapter,
 )
 from llmcompressor.utils.triton_backend import enable_fla_reference_kda
 
@@ -53,39 +63,113 @@ def _kda_backend_choice() -> str:
     return select_kda_backend(default_uses_triton=True)
 
 
-if _kda_backend_choice() == "fla_reference":
+def _native_kda_reference(function):
+    """Resolve the Torch reference without invoking a Hub kernel module."""
+    reference = inspect.unwrap(function)
+    if isinstance(reference, nn.Module):
+        wrapped = inspect.getclosurevars(type(reference).forward).nonlocals.get("func")
+        if wrapped is None or not callable(wrapped):
+            raise RuntimeError("Cannot resolve the native GLM KDA implementation")
+        reference = inspect.unwrap(wrapped)
+    if not inspect.isfunction(reference):
+        raise RuntimeError("Native GLM KDA must resolve to a Python reference function")
+    return reference
+
+
+_BOUND_KDA_BACKEND = _kda_backend_choice()
+
+if _BOUND_KDA_BACKEND == "fla_reference":
     _force_fla_reference_kda_backend()
 
 try:
     import transformers.models.glm5_next.modeling_glm5_next as _glm5_modeling
 
-    if _kda_backend_choice() == "fusion":
+    if _BOUND_KDA_BACKEND == "fusion":
         _fusion_provider = require_fusion_provider()
         _glm5_modeling.chunk_kimi_delta_attention = fusion_kda_adapter(_fusion_provider)
         _glm5_modeling.recurrent_kimi_delta_attention = fusion_kda_adapter(
             _fusion_provider, recurrent=True
         )
-    elif _kda_backend_choice() == "torch":
+    elif _BOUND_KDA_BACKEND == "torch":
         # The decorated functions retain the readable Transformers reference
         # under ``__wrapped__``.  Use it only when explicitly requested.
-        import inspect
-
-        _glm5_modeling.chunk_kimi_delta_attention = inspect.unwrap(
-            _glm5_modeling.chunk_kimi_delta_attention
+        _glm5_modeling.chunk_kimi_delta_attention = windowed_native_kda_adapter(
+            _native_kda_reference(_glm5_modeling.chunk_kimi_delta_attention)
         )
-        _glm5_modeling.recurrent_kimi_delta_attention = inspect.unwrap(
+        _glm5_modeling.recurrent_kimi_delta_attention = _native_kda_reference(
             _glm5_modeling.recurrent_kimi_delta_attention
         )
 
+    from transformers.cache_utils import StaticCache
+    from transformers.modeling_outputs import MoeCausalLMOutputWithPast
     from transformers.models.glm5_next.modeling_glm5_next import (
         Glm5NextTextAttention,
+        Glm5NextTextHyperConnection,
         Glm5NextTextMoE,
         Glm5NextTextRMSNorm,
     )
+
+    _GLM5_OUTPUT_TYPE = getattr(
+        _glm5_modeling,
+        "MultimodalMoeCausalLMOutputWithPast",
+        MoeCausalLMOutputWithPast,
+    )
+    _GLM5_OUTPUT_FIELDS = tuple(
+        field.name
+        for field in fields(_GLM5_OUTPUT_TYPE)
+        if field.name not in {"loss", "aux_loss", "logits"}
+    )
+    _COMPRESSION_MASK_FACTORY = getattr(_glm5_modeling, "create_compression_mask", None)
 except ImportError:  # pragma: no cover - depends on the installed Transformers
     Glm5NextTextAttention = None
+    Glm5NextTextHyperConnection = None
     Glm5NextTextMoE = None
     Glm5NextTextRMSNorm = None
+    StaticCache = None
+    _GLM5_OUTPUT_TYPE = None
+    _GLM5_OUTPUT_FIELDS = ()
+    _COMPRESSION_MASK_FACTORY = None
+
+
+_GLM5_CACHE_ARGUMENT = "cache" if "cache" in _GLM5_OUTPUT_FIELDS else "past_key_values"
+
+DSA_WINDOW_TOKENS_ENV = "LLMCOMPRESSOR_DSA_WINDOW_TOKENS"
+HC_WINDOW_TOKENS_ENV = "LLMCOMPRESSOR_HC_WINDOW_TOKENS"
+_LOGGED_DSA_WINDOWS: set[tuple[str, int, int, int]] = set()
+_LOGGED_HC_WINDOWS: set[tuple[str, int, int, int]] = set()
+
+if StaticCache is not None:
+
+    class _PrefixStaticCache(StaticCache):
+        """Preallocate DSA state while exposing only the initialized prefix."""
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._kv_lengths: dict[int, int] = {}
+            self._indexer_lengths: dict[int, int] = {}
+
+        def update(self, key_states, value_states, layer_idx, *args, **kwargs):
+            keys, values = super().update(
+                key_states,
+                value_states,
+                layer_idx,
+                *args,
+                **kwargs,
+            )
+            length = self._kv_lengths.get(layer_idx, 0) + key_states.shape[-2]
+            self._kv_lengths[layer_idx] = length
+            return keys[..., :length, :], values[..., :length, :]
+
+        def update_indexer(self, indexer_key_states, layer_idx):
+            states = super().update_indexer(indexer_key_states, layer_idx)
+            length = (
+                self._indexer_lengths.get(layer_idx, 0) + indexer_key_states.shape[1]
+            )
+            self._indexer_lengths[layer_idx] = length
+            return states[:, :length]
+
+else:  # pragma: no cover - only used without GLM-capable Transformers
+    _PrefixStaticCache = None
 
 
 def _require_transformers_glm5() -> None:
@@ -184,7 +268,7 @@ def _extended_text_config(config, layer_idx: int):
     )
     extended = copy.copy(text_config)
     for field, value in (
-        ("layer_types", "deepseek_sparse_attention"),
+        ("layer_types", "indexed_attention"),
         ("mlp_layer_types", "sparse"),
         ("indexer_types", "full"),
     ):
@@ -210,10 +294,17 @@ class Glm5NextMTPLayer(nn.Module):
 
     _no_split_modules = ["Glm5NextMTPLayer"]
 
-    def __init__(self, model, layer_idx: int, raw_tensors: dict[str, torch.Tensor]):
+    def __init__(
+        self,
+        model,
+        layer_idx: int,
+        raw_tensors: dict[str, torch.Tensor] | None = None,
+    ):
         super().__init__()
         _require_transformers_glm5()
-        if not any(name.startswith("self_attn.indexer.") for name in raw_tensors):
+        if raw_tensors is not None and not any(
+            name.startswith("self_attn.indexer.") for name in raw_tensors
+        ):
             raise ValueError(
                 "GLM-5.3 MTP requires its own full DSA indexer, but no "
                 "self_attn.indexer.* tensors were found in the checkpoint."
@@ -239,6 +330,8 @@ class Glm5NextMTPLayer(nn.Module):
         )
 
         self.to(device=reference.device, dtype=reference.dtype)
+        if raw_tensors is None:
+            return
         state_dict = {
             name: tensor.to(device=reference.device, dtype=reference.dtype)
             for name, tensor in _fuse_mtp_experts(raw_tensors).items()
@@ -254,14 +347,14 @@ class Glm5NextMTPLayer(nn.Module):
     def forward(
         self,
         previous_hidden_states: torch.Tensor,
-        input_ids: torch.Tensor | None,
-        embed_tokens: nn.Embedding,
+        input_ids: torch.Tensor | None = None,
+        embed_tokens: nn.Embedding | None = None,
         input_embeds: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if input_embeds is None:
-            if input_ids is None:
+            if input_ids is None or embed_tokens is None:
                 raise ValueError("GLM-5.3 MTP needs input_ids or input_embeds")
             input_embeds = embed_tokens(input_ids)
 
@@ -270,7 +363,11 @@ class Glm5NextMTPLayer(nn.Module):
         # -1, ...) shape is undefined for that case.  The result is discarded
         # by the calibration wrapper, so returning the aligned hidden states is
         # sufficient and keeps generation-style calls valid.
-        if input_embeds.shape[1] == 0:
+        # The empty-sequence guard is needed for eager one-token target
+        # passes, but ``shape[1] == 0`` is a data-dependent boolean during
+        # FX tracing. Keep tracing through the MTP layer so its targets stay
+        # visible to sequential/GPTQ target selection.
+        if not is_fx_tracing() and input_embeds.shape[1] == 0:
             return previous_hidden_states
 
         hidden_states = self.eh_proj(
@@ -280,14 +377,28 @@ class Glm5NextMTPLayer(nn.Module):
         )
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
+        if _COMPRESSION_MASK_FACTORY is not None:
+            attention_mask = _COMPRESSION_MASK_FACTORY(
+                config=self.self_attn.config,
+                inputs_embeds=hidden_states,
+                attention_mask=attention_mask,
+                cache=None,
+                layer_idx=self.self_attn.layer_idx,
+            )
+        elif attention_mask is None:
+            attention_mask = torch.ones(
+                hidden_states.shape[:2], dtype=torch.bool, device=hidden_states.device
+            )
+        else:
+            attention_mask = attention_mask.bool()
         attn_out = self.self_attn(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=None,
             use_cache=False,
             position_embeddings=None,
             prev_topk_indices=None,
+            **{_GLM5_CACHE_ARGUMENT: None},
         )
         hidden_states = residual + (
             attn_out[0] if isinstance(attn_out, tuple) else attn_out
@@ -305,8 +416,614 @@ def _register_mtp_no_split_module(model: nn.Module) -> None:
         model._no_split_modules = [*no_split_modules, "Glm5NextMTPLayer"]
 
 
-def attach_mtp_layer(model, model_path: str) -> None:
-    """Attach and load ``model.language_model.layers.45`` for calibration."""
+def _configured_dsa_window_tokens() -> int | None:
+    configured = os.getenv(DSA_WINDOW_TOKENS_ENV)
+    if configured is None or not configured.strip():
+        return None
+    try:
+        tokens = int(configured)
+    except ValueError as error:
+        raise ValueError(f"{DSA_WINDOW_TOKENS_ENV} must be an integer") from error
+    if tokens <= 0:
+        raise ValueError(f"{DSA_WINDOW_TOKENS_ENV} must be positive")
+    return tokens
+
+
+def _configured_hc_window_tokens() -> int | None:
+    configured = os.getenv(HC_WINDOW_TOKENS_ENV)
+    if configured is None or not configured.strip():
+        return None
+    try:
+        tokens = int(configured)
+    except ValueError as error:
+        raise ValueError(f"{HC_WINDOW_TOKENS_ENV} must be an integer") from error
+    if tokens <= 0:
+        raise ValueError(f"{HC_WINDOW_TOKENS_ENV} must be positive")
+    return tokens
+
+
+def _hc_runtime_bytes_per_token(hyper_connection: nn.Module) -> int:
+    hidden_size = hyper_connection.fn.shape[1] // hyper_connection.hc_mult
+    return (
+        hidden_size * hyper_connection.fn.element_size()
+        + (hyper_connection.hc_mult + hyper_connection.hc_mult**2)
+        * torch.float32.itemsize
+    )
+
+
+def _hc_window_workspace_bytes(
+    hyper_connection: nn.Module,
+    window_tokens: int,
+    *,
+    batch_size: int,
+) -> int:
+    hidden_size = hyper_connection.fn.shape[1] // hyper_connection.hc_mult
+    return (
+        4
+        * batch_size
+        * window_tokens
+        * hyper_connection.hc_mult
+        * hidden_size
+        * torch.float32.itemsize
+    )
+
+
+def _hc_fixed_runtime_bytes(hyper_connection: nn.Module) -> int:
+    return max(
+        1 << 20,
+        _hc_window_workspace_bytes(
+            hyper_connection,
+            1,
+            batch_size=1,
+        ),
+    )
+
+
+def _hc_window_tokens(
+    hyper_connection: nn.Module,
+    *,
+    total_tokens: int,
+    sequence_length: int,
+    batch_size: int,
+    available_bytes: int,
+) -> int:
+    persistent = total_tokens * _hc_runtime_bytes_per_token(hyper_connection)
+    per_window_token = _hc_window_workspace_bytes(
+        hyper_connection,
+        1,
+        batch_size=batch_size,
+    )
+    tokens = max(1, available_bytes - persistent) // max(1, per_window_token)
+    tokens = min(sequence_length, max(1, tokens))
+    return max(1, tokens // 64 * 64) if tokens >= 64 else tokens
+
+
+def _windowed_hc_forward(self, hidden_streams: torch.Tensor):
+    original_forward = self._streaming_hc_forward
+    sequence_length = hidden_streams.shape[1]
+    if is_fx_tracing() or sequence_length == 0:
+        return original_forward(hidden_streams)
+
+    configured_window = _configured_hc_window_tokens()
+    total_tokens = hidden_streams.shape[0] * sequence_length
+    available = available_runtime_workspace_bytes(hidden_streams)
+    full_runtime = total_tokens * _hc_runtime_bytes_per_token(
+        self
+    ) + _hc_window_workspace_bytes(
+        self,
+        sequence_length,
+        batch_size=hidden_streams.shape[0],
+    )
+    if configured_window is None and (available is None or full_runtime <= available):
+        return original_forward(hidden_streams)
+
+    if configured_window is None:
+        window_tokens = _hc_window_tokens(
+            self,
+            total_tokens=total_tokens,
+            sequence_length=sequence_length,
+            batch_size=hidden_streams.shape[0],
+            available_bytes=available,
+        )
+    else:
+        window_tokens = min(sequence_length, configured_window)
+
+    while True:
+        post = comb = collapsed = None
+        chunk_post = chunk_comb = chunk_collapsed = None
+        try:
+            post = torch.empty(
+                *hidden_streams.shape[:2],
+                self.hc_mult,
+                dtype=torch.float32,
+                device=hidden_streams.device,
+            )
+            comb = torch.empty(
+                *hidden_streams.shape[:2],
+                self.hc_mult,
+                self.hc_mult,
+                dtype=torch.float32,
+                device=hidden_streams.device,
+            )
+            collapsed = torch.empty(
+                *hidden_streams.shape[:2],
+                hidden_streams.shape[-1],
+                dtype=hidden_streams.dtype,
+                device=hidden_streams.device,
+            )
+            for start in range(0, sequence_length, window_tokens):
+                end = min(sequence_length, start + window_tokens)
+                chunk_post, chunk_comb, chunk_collapsed = original_forward(
+                    hidden_streams[:, start:end]
+                )
+                post[:, start:end].copy_(chunk_post)
+                comb[:, start:end].copy_(chunk_comb)
+                collapsed[:, start:end].copy_(chunk_collapsed)
+                del chunk_post, chunk_comb, chunk_collapsed
+                chunk_post = chunk_comb = chunk_collapsed = None
+            break
+        except torch.OutOfMemoryError:
+            if window_tokens <= 1:
+                raise
+            del (
+                post,
+                comb,
+                collapsed,
+                chunk_post,
+                chunk_comb,
+                chunk_collapsed,
+            )
+            window_tokens = max(1, window_tokens // 2)
+            if window_tokens >= 64:
+                window_tokens = max(64, window_tokens // 64 * 64)
+            if hidden_streams.device.type == "cuda":
+                torch.cuda.empty_cache()
+            logger.warning(
+                "GLM5 hyper-connection window exceeded live device headroom; "
+                f"retrying with {window_tokens:,} tokens"
+            )
+
+    identity = (
+        str(hidden_streams.device),
+        sequence_length,
+        self.hc_mult,
+        window_tokens,
+    )
+    if identity not in _LOGGED_HC_WINDOWS:
+        _LOGGED_HC_WINDOWS.add(identity)
+        logger.info(
+            "GLM5 hyper-connection uses token windows | "
+            f"sequence={sequence_length:,} | window={window_tokens:,}"
+        )
+    return post, comb, collapsed
+
+
+def _dsa_element_size(attention: nn.Module) -> int:
+    return attention.o_proj.weight.element_size()
+
+
+def _dsa_topk_width(attention: nn.Module) -> int:
+    indexer = attention.indexer
+    if indexer is None:
+        return 0
+    width = indexer.index_topk
+    if indexer.index_kpool_always_select_tail:
+        width += indexer.index_kpool - 1
+    return width
+
+
+def _dsa_pool_bytes_per_token(attention: nn.Module) -> int:
+    indexer = attention.indexer
+    if indexer is None:
+        return 0
+    element_size = _dsa_element_size(attention)
+    grouped_states = 4 * indexer.head_dim * element_size
+    fp32_states = 3 * indexer.head_dim * torch.float32.itemsize
+    pool_outputs = ceil(
+        (indexer.head_dim * element_size + 2 * torch.int64.itemsize)
+        / indexer.index_kpool
+    )
+    return grouped_states + fp32_states + pool_outputs + 32
+
+
+def _dsa_cross_bytes_per_query_key(attention: nn.Module) -> int:
+    indexer = attention.indexer
+    indexer_bytes = 0
+    if indexer is not None:
+        indexer_bytes = (
+            ceil(
+                (
+                    3 * indexer.n_heads * torch.float32.itemsize
+                    + 2 * torch.float32.itemsize
+                    + 1
+                )
+                / indexer.index_kpool
+            )
+            + 2
+        )
+    if getattr(attention.config, "_attn_implementation", None) == "eager":
+        attention_bytes = 2 * attention.num_heads * torch.float32.itemsize
+    else:
+        attention_bytes = 6
+    return max(indexer_bytes, attention_bytes)
+
+
+def _dsa_query_local_bytes(attention: nn.Module) -> int:
+    element_size = _dsa_element_size(attention)
+    projection_elements = (
+        2 * attention.q_lora_rank
+        + attention.num_heads * attention.qk_head_dim
+        + 2 * attention.kv_lora_rank
+        + 2 * attention.num_heads * (attention.qk_head_dim + attention.v_head_dim)
+        + attention.hidden_size
+    )
+    indexer = attention.indexer
+    indexer_bytes = 0
+    if indexer is not None:
+        indexer_elements = (
+            indexer.n_heads * indexer.head_dim
+            + 4 * indexer.head_dim
+            + 2 * indexer.n_heads
+        )
+        indexer_bytes = indexer_elements * element_size
+        indexer_bytes += 12 * _dsa_topk_width(attention)
+    return projection_elements * element_size + indexer_bytes
+
+
+def _dsa_runtime_bytes_per_token(attention: nn.Module) -> int:
+    element_size = _dsa_element_size(attention)
+    cache_bytes = (
+        attention.num_heads
+        * (attention.qk_head_dim + attention.v_head_dim)
+        * element_size
+    )
+    output_bytes = attention.hidden_size * element_size
+    indexer_cache = 0
+    if attention.indexer is not None:
+        indexer_cache = (2 * attention.indexer.head_dim + 1) * element_size
+    return (
+        cache_bytes
+        + output_bytes
+        + indexer_cache
+        + _dsa_pool_bytes_per_token(attention)
+        + _dsa_cross_bytes_per_query_key(attention)
+    )
+
+
+def _dsa_fixed_runtime_bytes(attention: nn.Module) -> int:
+    return max(1 << 20, _dsa_query_local_bytes(attention))
+
+
+def _dsa_runtime_bytes(
+    attention: nn.Module,
+    *,
+    total_tokens: int,
+    sequence_length: int,
+    window_tokens: int,
+    batch_size: int,
+) -> int:
+    baseline = total_tokens * _dsa_runtime_bytes_per_token(
+        attention
+    ) + batch_size * _dsa_fixed_runtime_bytes(attention)
+    if window_tokens <= 1:
+        return baseline
+    per_extra_query = total_tokens * _dsa_cross_bytes_per_query_key(
+        attention
+    ) + batch_size * _dsa_query_local_bytes(attention)
+    return baseline + (min(sequence_length, window_tokens) - 1) * per_extra_query
+
+
+def _dsa_window_tokens(
+    attention: nn.Module,
+    *,
+    total_tokens: int,
+    sequence_length: int,
+    batch_size: int,
+    available_bytes: int,
+) -> int:
+    baseline = _dsa_runtime_bytes(
+        attention,
+        total_tokens=total_tokens,
+        sequence_length=sequence_length,
+        window_tokens=1,
+        batch_size=batch_size,
+    )
+    per_extra_query = total_tokens * _dsa_cross_bytes_per_query_key(
+        attention
+    ) + batch_size * _dsa_query_local_bytes(attention)
+    tokens = 1 + max(0, available_bytes - baseline) // max(1, per_extra_query)
+    tokens = min(sequence_length, tokens)
+    return max(1, tokens // 64 * 64) if tokens >= 64 else max(1, tokens)
+
+
+def _slice_dsa_attention_mask(
+    attention_mask: torch.Tensor | None,
+    start: int,
+    end: int,
+) -> torch.Tensor | None:
+    if attention_mask is None or attention_mask.ndim != 2:
+        return attention_mask
+    return attention_mask[:, start:end]
+
+
+def _dsa_window_attention_mask(attention, hidden_states, attention_mask, cache):
+    if _COMPRESSION_MASK_FACTORY is None:
+        return attention_mask
+    padding_mask = None if attention_mask is None else attention_mask.diff(dim=-1)
+    return _COMPRESSION_MASK_FACTORY(
+        config=attention.config,
+        inputs_embeds=hidden_states,
+        attention_mask=padding_mask,
+        cache=cache,
+        layer_idx=attention.layer_idx,
+    )
+
+
+def _windowed_dsa_forward(
+    self,
+    hidden_states: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    past_key_values=None,
+    prev_topk_indices: torch.Tensor | None = None,
+    *,
+    cache=None,
+    **kwargs,
+):
+    past_key_values = cache if cache is not None else past_key_values
+    original_forward = self._streaming_dsa_forward
+    sequence_length = hidden_states.shape[1]
+    if (
+        is_fx_tracing()
+        or sequence_length == 0
+        or past_key_values is not None
+        or StaticCache is None
+    ):
+        return original_forward(
+            hidden_states=hidden_states,
+            attention_mask=attention_mask,
+            prev_topk_indices=prev_topk_indices,
+            **{_GLM5_CACHE_ARGUMENT: past_key_values},
+            **kwargs,
+        )
+
+    configured_window = _configured_dsa_window_tokens()
+    total_tokens = hidden_states.shape[0] * sequence_length
+    available = available_runtime_workspace_bytes(hidden_states)
+    full_runtime = _dsa_runtime_bytes(
+        self,
+        total_tokens=total_tokens,
+        sequence_length=sequence_length,
+        window_tokens=sequence_length,
+        batch_size=hidden_states.shape[0],
+    )
+    if configured_window is None and (available is None or full_runtime <= available):
+        return original_forward(
+            hidden_states=hidden_states,
+            attention_mask=attention_mask,
+            prev_topk_indices=prev_topk_indices,
+            **{_GLM5_CACHE_ARGUMENT: None},
+            **kwargs,
+        )
+
+    if configured_window is None:
+        window_tokens = _dsa_window_tokens(
+            self,
+            total_tokens=total_tokens,
+            sequence_length=sequence_length,
+            batch_size=hidden_states.shape[0],
+            available_bytes=available,
+        )
+    else:
+        window_tokens = min(sequence_length, configured_window)
+
+    while True:
+        cache = output = topk_output = None
+        chunk_output = chunk_weights = chunk_topk = None
+        try:
+            cache = _PrefixStaticCache(
+                config=self.config,
+                max_cache_len=sequence_length,
+            )
+            output = torch.empty_like(hidden_states)
+            if self.next_skip_topk:
+                topk_output = torch.empty(
+                    hidden_states.shape[0],
+                    sequence_length,
+                    _dsa_topk_width(self),
+                    dtype=torch.int32,
+                    device=hidden_states.device,
+                )
+            for start in range(0, sequence_length, window_tokens):
+                end = min(sequence_length, start + window_tokens)
+                chunk_hidden = hidden_states[:, start:end]
+                chunk_mask = (
+                    _slice_dsa_attention_mask(attention_mask, start, end)
+                    if _COMPRESSION_MASK_FACTORY is None
+                    else _dsa_window_attention_mask(
+                        self, chunk_hidden, attention_mask, cache
+                    )
+                )
+                chunk_output, chunk_weights, chunk_topk = original_forward(
+                    hidden_states=chunk_hidden,
+                    attention_mask=chunk_mask,
+                    prev_topk_indices=(
+                        None
+                        if prev_topk_indices is None
+                        else prev_topk_indices[:, start:end]
+                    ),
+                    **{_GLM5_CACHE_ARGUMENT: cache},
+                    **kwargs,
+                )
+                output[:, start:end].copy_(chunk_output)
+                if topk_output is not None:
+                    topk_output[:, start:end].copy_(chunk_topk)
+                del chunk_output, chunk_weights, chunk_topk
+                chunk_output = chunk_weights = chunk_topk = None
+            break
+        except torch.OutOfMemoryError:
+            if window_tokens <= 1:
+                raise
+            del (
+                cache,
+                output,
+                topk_output,
+                chunk_output,
+                chunk_weights,
+                chunk_topk,
+            )
+            window_tokens = max(1, window_tokens // 2)
+            if window_tokens >= 64:
+                window_tokens = max(64, window_tokens // 64 * 64)
+            if hidden_states.device.type == "cuda":
+                torch.cuda.empty_cache()
+            logger.warning(
+                "GLM5 DSA window exceeded live device headroom; retrying "
+                f"with {window_tokens:,} tokens"
+            )
+
+    identity = (
+        str(hidden_states.device),
+        sequence_length,
+        self.layer_idx,
+        window_tokens,
+    )
+    if identity not in _LOGGED_DSA_WINDOWS:
+        _LOGGED_DSA_WINDOWS.add(identity)
+        logger.info(
+            "GLM5 DSA uses state-preserving query windows | "
+            f"layer={self.layer_idx} | sequence={sequence_length:,} | "
+            f"window={window_tokens:,}"
+        )
+    return output, None, topk_output
+
+
+def prepare_streaming_moe(model: nn.Module) -> None:
+    """Keep routed expert calls visible to FX in the GLM text and MTP layers."""
+
+    def estimate_kda_runtime_per_token(self, modules):
+        linears = tuple(module for module in modules if isinstance(module, nn.Linear))
+        transient = max(
+            (
+                4 * (2 * module.in_features + 2 * module.out_features)
+                for module in linears
+            ),
+            default=0,
+        )
+        outputs = sum(4 * module.out_features for module in linears)
+        backend_workspace = (
+            2 * self.num_heads * (4 * self.head_dim + 1) if backend == "fla" else 0
+        )
+        return max(transient, outputs) + backend_workspace
+
+    def estimate_kda_fixed_runtime(self, _modules):
+        recurrent_state = (
+            self.num_heads * self.head_dim * self.head_dim * torch.float32.itemsize
+        )
+        if backend != "torch":
+            return recurrent_state
+        return recurrent_state + native_kda_workspace_bytes(
+            64, self.num_heads, self.head_dim, self.head_dim
+        )
+
+    def estimate_dsa_runtime_per_token(self, _modules):
+        return _dsa_runtime_bytes_per_token(self)
+
+    def estimate_dsa_fixed_runtime(self, _modules):
+        return _dsa_fixed_runtime_bytes(self)
+
+    def estimate_hc_runtime_per_token(self, _modules):
+        return _hc_runtime_bytes_per_token(self)
+
+    def estimate_hc_fixed_runtime(self, _modules):
+        return _hc_fixed_runtime_bytes(self)
+
+    def forward(self, hidden_states):
+        residual = hidden_states
+        _, topk_weights, topk_indices = self.gate(hidden_states)
+        hidden_states = hidden_states.flatten(0, -2)
+        hidden_states = self.experts(hidden_states, topk_indices, topk_weights)
+        return hidden_states.reshape_as(residual) + self.shared_experts(residual)
+
+    backend = _BOUND_KDA_BACKEND
+    text_config = model.config.get_text_config()
+    linear_attn_config = getattr(text_config, "linear_attn_config", None)
+    kda_layers = set(
+        (
+            linear_attn_config.get("kda_layers", ())
+            if isinstance(linear_attn_config, Mapping)
+            else getattr(linear_attn_config, "kda_layers", ())
+        )
+        or ()
+    )
+    model.config._streaming_kda_backend = backend
+    for layer_index, layer in enumerate(model.model.language_model.layers):
+        for hyper_connection in (
+            getattr(layer, "attn_hc", None),
+            getattr(layer, "ffn_hc", None),
+        ):
+            if Glm5NextTextHyperConnection is None or not isinstance(
+                hyper_connection, Glm5NextTextHyperConnection
+            ):
+                continue
+            hyper_connection._streaming_runtime_policy = "glm5-hc-windowed-v1"
+            hyper_connection.estimate_streaming_runtime_bytes_per_token = (
+                types.MethodType(
+                    estimate_hc_runtime_per_token,
+                    hyper_connection,
+                )
+            )
+            hyper_connection.estimate_streaming_runtime_fixed_bytes = types.MethodType(
+                estimate_hc_fixed_runtime,
+                hyper_connection,
+            )
+            if not hasattr(hyper_connection, "_streaming_hc_forward"):
+                hyper_connection._streaming_hc_forward = hyper_connection.forward
+                hyper_connection.forward = types.MethodType(
+                    _windowed_hc_forward,
+                    hyper_connection,
+                )
+        attention = getattr(layer, "self_attn", None)
+        if layer_index in kda_layers and backend in {"torch", "fla", "fusion"}:
+            policy = {
+                "torch": "glm5-kda-windowed-native-v1",
+                "fla": "glm5-kda-fla-v1",
+                "fusion": "glm5-kda-fusion-v1",
+            }[backend]
+            layer.self_attn._streaming_runtime_policy = policy
+            layer.self_attn.estimate_streaming_runtime_bytes_per_token = (
+                types.MethodType(estimate_kda_runtime_per_token, layer.self_attn)
+            )
+            layer.self_attn.estimate_streaming_runtime_fixed_bytes = types.MethodType(
+                estimate_kda_fixed_runtime, layer.self_attn
+            )
+        elif isinstance(attention, Glm5NextTextAttention):
+            attention._streaming_runtime_policy = "glm5-dsa-windowed-static-v1"
+            attention.estimate_streaming_runtime_bytes_per_token = types.MethodType(
+                estimate_dsa_runtime_per_token, attention
+            )
+            attention.estimate_streaming_runtime_fixed_bytes = types.MethodType(
+                estimate_dsa_fixed_runtime, attention
+            )
+            if not hasattr(attention, "_streaming_dsa_forward"):
+                attention._streaming_dsa_forward = attention.forward
+                attention.forward = types.MethodType(_windowed_dsa_forward, attention)
+        if isinstance(layer.mlp, Glm5NextTextMoE):
+            layer.mlp.forward = types.MethodType(forward, layer.mlp)
+
+
+def _capture_text_inputs(language_model: nn.Module):
+    inputs = {}
+    caller_thread = get_ident()
+
+    def capture(module, args, kwargs):
+        if get_ident() == caller_thread:
+            inputs["inputs_embeds"] = kwargs["inputs_embeds"]
+
+    return inputs, language_model.register_forward_pre_hook(capture, with_kwargs=True)
+
+
+def attach_mtp_layer(model, model_path: str | None = None) -> None:
+    """Attach the calibration MTP layer and optionally load eager weights."""
     _require_transformers_glm5()
     text_config = model.config.get_text_config()
     mtp_count = getattr(text_config, "num_nextn_predict_layers", 1)
@@ -316,15 +1033,15 @@ def attach_mtp_layer(model, model_path: str) -> None:
         )
 
     layer_idx = text_config.num_hidden_layers
-    prefix = f"model.language_model.layers.{layer_idx}"
-    raw = _load_mtp_tensors(model_path, prefix)
-    mtp_layer = Glm5NextMTPLayer(model, layer_idx, raw)
     language_model = model.model.language_model
     if len(language_model.layers) != layer_idx:
         raise ValueError(
             f"Expected {layer_idx} loaded GLM-5.3 text layers, "
             f"got {len(language_model.layers)}."
         )
+    prefix = f"model.language_model.layers.{layer_idx}"
+    raw = _load_mtp_tensors(model_path, prefix) if model_path is not None else None
+    mtp_layer = Glm5NextMTPLayer(model, layer_idx, raw)
     language_model.layers.append(mtp_layer)
     _register_mtp_no_split_module(model)
 
@@ -345,24 +1062,35 @@ def attach_mtp_layer(model, model_path: str) -> None:
         mm_token_type_ids=None,
         logits_to_keep=0,
         cache_position=None,
+        mm_encoder_outputs=None,
+        cache=None,
         **kwargs,
     ):
-        outputs = self.model(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            past_key_values=past_key_values,
-            inputs_embeds=inputs_embeds,
-            use_cache=use_cache,
-            pixel_values=pixel_values,
-            pixel_values_videos=pixel_values_videos,
-            image_grid_thw=image_grid_thw,
-            video_grid_thw=video_grid_thw,
-            output_router_logits=output_router_logits,
-            mm_token_type_ids=mm_token_type_ids,
-            cache_position=cache_position,
-            **kwargs,
-        )
+        target_inputs, handle = _capture_text_inputs(self.model.language_model)
+        try:
+            outputs = self.model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                pixel_values=pixel_values,
+                pixel_values_videos=pixel_values_videos,
+                image_grid_thw=image_grid_thw,
+                video_grid_thw=video_grid_thw,
+                output_router_logits=output_router_logits,
+                mm_token_type_ids=mm_token_type_ids,
+                cache_position=cache_position,
+                mm_encoder_outputs=mm_encoder_outputs,
+                **{
+                    _GLM5_CACHE_ARGUMENT: cache
+                    if cache is not None
+                    else past_key_values
+                },
+                **kwargs,
+            )
+        finally:
+            handle.remove()
         hidden_states = outputs.last_hidden_state
         slice_indices = (
             slice(-logits_to_keep, None)
@@ -393,58 +1121,43 @@ def attach_mtp_layer(model, model_path: str) -> None:
             position_ids = position_ids.unsqueeze(0)
 
         mtp_hidden_states = hidden_states[:, :-1, :]
-        mtp_position_ids = position_ids[:, 1:]
-        mtp_input_ids = input_ids[:, 1:] if input_ids is not None else None
-        mtp_input_embeds = inputs_embeds[:, 1:] if inputs_embeds is not None else None
+        mtp_position_ids = position_ids[..., :-1]
+        mtp_input_embeds = target_inputs["inputs_embeds"][:, 1:]
         if attention_mask is None:
             mtp_attention_mask = torch.ones(
                 mtp_hidden_states.shape[:2],
                 dtype=torch.bool,
-                device=mtp_hidden_states.device,
+                device=hidden_states.device,
             )
-        elif torch.is_tensor(attention_mask) and attention_mask.ndim == 2:
-            mtp_attention_mask = attention_mask[:, 1:].bool()
+        elif not isinstance(attention_mask, dict) and attention_mask.ndim == 2:
+            mtp_attention_mask = (
+                attention_mask[:, :-1].bool() & attention_mask[:, 1:].bool()
+            )
         else:
             raise ValueError(
                 "GLM-5.3 MTP calibration expects a 2D padding mask; the HF "
                 "KPool indexer builds its own causal sparse-attention mask."
             )
 
-        # Online vLLM keeps an initial position-0 placeholder and zeros its
-        # embedding in fused_eh_norm.  Offline teacher-forced calibration drops
-        # that unpaired slot instead: token t+1 is aligned with target hidden t,
-        # so this slice starts at position 1 for an ordinary text sequence.
         self.model.language_model.layers[self.config.text_config.num_hidden_layers](
             previous_hidden_states=mtp_hidden_states,
-            input_ids=mtp_input_ids,
             input_embeds=mtp_input_embeds,
-            embed_tokens=self.model.language_model.embed_tokens,
             attention_mask=mtp_attention_mask,
             position_ids=mtp_position_ids,
         )
 
-        return MoeCausalLMOutputWithPast(
+        return _GLM5_OUTPUT_TYPE(
             loss=loss,
             aux_loss=None,
             logits=logits,
-            past_key_values=outputs.past_key_values,
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
-            router_logits=outputs.router_logits,
+            **{name: getattr(outputs, name, None) for name in _GLM5_OUTPUT_FIELDS},
         )
 
     model.forward = types.MethodType(forward, model)
 
 
-try:
-    from transformers.models.glm5_next.modeling_glm5_next import (
-        MoeCausalLMOutputWithPast,
-    )
-except ImportError:  # pragma: no cover - imported only by the attach path
-    MoeCausalLMOutputWithPast = None
-
-
 __all__ = [
     "Glm5NextMTPLayer",
     "attach_mtp_layer",
+    "prepare_streaming_moe",
 ]

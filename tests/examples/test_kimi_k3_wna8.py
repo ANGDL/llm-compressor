@@ -9,6 +9,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from datasets import Dataset
+from llmcompressor.datasets import calibration
+
 MODULE_PATH = (
     Path(__file__).parents[2] / "examples" / "streaming_oneshot" / "kimi_k3_wNa8.py"
 )
@@ -16,12 +19,6 @@ MODULE_SPEC = importlib.util.spec_from_file_location("kimi_k3_wna8", MODULE_PATH
 assert MODULE_SPEC is not None and MODULE_SPEC.loader is not None
 KIMI_K3_WNA8 = importlib.util.module_from_spec(MODULE_SPEC)
 MODULE_SPEC.loader.exec_module(KIMI_K3_WNA8)
-
-
-class _FakeDataset(list):
-    def shuffle(self, seed):
-        self.shuffle_seed = seed
-        return self
 
 
 def _tiny_text_config(num_experts=2):
@@ -56,31 +53,35 @@ def test_calibration_datasets_use_independent_splits(monkeypatch):
 
     def fake_load_dataset(dataset_id, *, split):
         calls.append((dataset_id, split))
-        return _FakeDataset([{"source": dataset_id}])
+        return Dataset.from_dict({"text": [dataset_id]})
 
-    monkeypatch.setattr(KIMI_K3_WNA8, "load_dataset", fake_load_dataset)
+    monkeypatch.setattr(calibration, "load_dataset", fake_load_dataset)
 
     multimodal_dataset, text_examples = KIMI_K3_WNA8.load_calibration_datasets(
-        dataset_id="vision-dataset",
-        dataset_split="test",
-        text_dataset_id="text-dataset",
-        text_dataset_split="train_sft",
-        num_calibration_samples=32,
-        text_calibration_samples=128,
+        sources="vision-dataset",
+        split="test",
+        text_sources="text-dataset",
+        text_split="train_sft",
+        samples=32,
+        text_samples=128,
     )
 
     assert calls == [
         ("vision-dataset", "test[:32]"),
         ("text-dataset", "train_sft[:128]"),
     ]
-    assert multimodal_dataset.shuffle_seed == 42
-    assert text_examples == [{"source": "text-dataset"}]
+    assert multimodal_dataset[0]["messages"][0]["content"] == [
+        {"type": "text", "text": "vision-dataset"}
+    ]
+    assert text_examples[0]["messages"][0]["content"] == [
+        {"type": "text", "text": "text-dataset"}
+    ]
 
 
 def test_k3_multimodal_message_uses_image_field():
     image = object()
 
-    messages = KIMI_K3_WNA8._build_multimodal_messages(
+    messages = KIMI_K3_WNA8.build_calibration_messages(
         {"image": image, "caption": ["A caption"]}
     )
 
@@ -115,6 +116,56 @@ def test_kda_num_heads_comes_from_text_config():
     )
 
     assert KIMI_K3_WNA8._kda_num_heads(config) == 96
+
+
+@pytest.mark.parametrize(
+    ("requested", "device", "available", "expected"),
+    [
+        ("auto", "cuda:0", True, "flash_attention_2"),
+        ("auto", "cuda:0", False, None),
+        ("auto", "cpu", True, "eager"),
+        ("eager", "cuda:0", False, "eager"),
+        ("flash_attention_2", "cpu", True, None),
+    ],
+)
+def test_text_attention_selection(monkeypatch, requested, device, available, expected):
+    monkeypatch.setattr(KIMI_K3_WNA8, "is_flash_attn_2_available", lambda: available)
+    if expected is None:
+        with pytest.raises(ValueError, match="--text-attention eager"):
+            KIMI_K3_WNA8._resolve_text_attention(requested, torch.device(device))
+    else:
+        assert (
+            KIMI_K3_WNA8._resolve_text_attention(requested, torch.device(device))
+            == expected
+        )
+
+
+def test_text_attention_is_set_before_model_construction(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {"text_config": {}, "vision_config": {"_attn_implementation": "eager"}}
+        ),
+        encoding="utf-8",
+    )
+    config = KIMI_K3_WNA8._register_k3_model(
+        tmp_path, text_attention="flash_attention_2"
+    )
+
+    def build_model(config):
+        assert config.text_config._attn_implementation == "flash_attention_2"
+        assert config.vision_config._attn_implementation == "eager"
+        config.text_config._attn_implementation = "eager"
+        return SimpleNamespace(
+            language_model=SimpleNamespace(
+                model=SimpleNamespace(config=config.text_config)
+            )
+        )
+
+    monkeypatch.setattr(KIMI_K3_WNA8, "KimiK3ForConditionalGeneration", build_model)
+    with pytest.raises(
+        RuntimeError, match="changed from 'flash_attention_2' to 'eager'"
+    ):
+        KIMI_K3_WNA8._build_k3_streaming_model(config)
 
 
 @pytest.mark.parametrize("scale_dtype", [None, torch.float32])
@@ -163,18 +214,18 @@ def test_text_dataset_can_be_disabled(monkeypatch, samples):
 
     def fake_load_dataset(dataset_id, *, split):
         calls.append((dataset_id, split))
-        return _FakeDataset([{"source": dataset_id}])
+        return Dataset.from_dict({"text": [dataset_id]})
 
-    monkeypatch.setattr(KIMI_K3_WNA8, "load_dataset", fake_load_dataset)
+    monkeypatch.setattr(calibration, "load_dataset", fake_load_dataset)
     text_dataset_id = None if samples else "text-dataset"
 
     _, text_examples = KIMI_K3_WNA8.load_calibration_datasets(
-        dataset_id="vision-dataset",
-        dataset_split="test",
-        text_dataset_id=text_dataset_id,
-        text_dataset_split="train_sft",
-        num_calibration_samples=2,
-        text_calibration_samples=samples,
+        sources="vision-dataset",
+        split="test",
+        text_sources=text_dataset_id,
+        text_split="train_sft",
+        samples=2,
+        text_samples=samples if text_dataset_id else 0,
     )
 
     assert calls == [("vision-dataset", "test[:2]")]

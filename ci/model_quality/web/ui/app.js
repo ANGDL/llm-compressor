@@ -3,7 +3,7 @@
 const STAGES = ["preflight", "quantize", "validate", "runtime-smoke", "evaluate", "report", "publish"];
 const ACTIVE_JOB = new Set(["CREATED", "QUEUED", "ALLOCATED", "RUNNING"]);
 const TERMINAL_STAGE = new Set(["PASS", "WARN", "FAIL", "FAILED", "SUCCESS", "SUCCEEDED", "SKIPPED", "RESOURCE_TIMEOUT", "CANCELED"]);
-const state = { models: [], runs: [], run: null, jobs: [], plan: null, scriptParams: [], cloneRequest: null, eventTimer: null, logTimer: null, opsTimer: null, logFollow: true, nodeMenu: null, nodeMenuKey: null, lanesExpanded: false, knownModelIds: new Set() };
+const state = { models: [], runs: [], run: null, jobs: [], plan: null, scriptParams: [], cloneRequest: null, eventTimer: null, logTimer: null, opsTimer: null, logFollow: true, nodeMenu: null, nodeMenuKey: null, lanesExpanded: false, knownModelIds: new Set(), cleanupBusy: new Set(), cleanupEmpty: new Set(), cleanupPhase: new Map() };
 const EVAL_PRESETS = { lm_eval: ["gsm8k", "mmlu"], evalscope: ["gsm8k", "ceval"] };
 const ROLE_HELP = {
   viewer: "Viewer · read-only: browse runs, logs, and the GPU/ops dashboards. Cannot plan, launch, retry, cancel, skip, or publish.",
@@ -305,6 +305,11 @@ async function loadRuns(options = {}) {
 }
 
 async function loadRun(runId) {
+  if (state.run?.run_id !== runId) {
+    state.cleanupBusy.clear();
+    state.cleanupEmpty.clear();
+    state.cleanupPhase.clear();
+  }
   $("#run-title").textContent = runId;
   try {
     const run = await api(`/api/runs/${encodeURIComponent(runId)}`);
@@ -613,7 +618,19 @@ function renderModels() {
     const scores = metrics.length
       ? `<div class="eval-scores"><p class="eyebrow">Evaluation scores · review manually</p><table class="eval-score-table"><thead><tr><th>Metric</th><th>Score</th></tr></thead><tbody>${metrics.map((metric) => `<tr><td>${escapeHtml(metric.name)}</td><td><code>${escapeHtml(formatNumber(metric.compressed_value))}</code></td></tr>`).join("")}</tbody></table></div>`
       : "";
-    return `<article class="model-card"><div class="model-head"><div><h3>${escapeHtml(model.model_id)}</h3><span class="muted">${escapeHtml(attempts || "No attempt history")}</span></div>${badge(model.status)}</div><div class="fingerprints"><span>Artifact <code>${escapeHtml(model.artifact_fingerprint || "not finalized")}</code></span><span>Evaluation <code>${escapeHtml(model.evaluation_fingerprint || "not finalized")}</code></span><span>Quality report <code>${escapeHtml(report.status || "not available")}</code></span></div>${scores}</article>`;
+    const quantizeStatus = String(model.stages?.quantize || "").toUpperCase();
+    const quantizeSucceeded = ["PASS", "PASSED", "SUCCESS", "SUCCEEDED"].includes(quantizeStatus);
+    const cleanupBusy = state.cleanupBusy.has(model.model_id);
+    const cleanupEmpty = state.cleanupEmpty.has(model.model_id);
+    const cleanupState = cleanupBusy ? "busy" : cleanupEmpty ? "empty" : "ready";
+    const cleanupLabel = cleanupBusy
+      ? state.cleanupPhase.get(model.model_id) || "Working…"
+      : cleanupEmpty ? "No tensor remnants" : quantizeSucceeded ? "Clean tensor files" : "Delete tensor remnants";
+    const cleanupFailure = ["FAIL", "FAILED", "CANCELED", "RESOURCE_TIMEOUT", "EXPIRED", "WARN"];
+    const cleanup = (cleanupFailure.includes(quantizeStatus) || cleanupFailure.includes(String(model.status || "").toUpperCase()) || quantizeSucceeded) && canControlPipeline()
+      ? `<button class="button danger" data-model-action="cleanup" data-model="${escapeHtml(model.model_id)}" data-cleanup-state="${cleanupState}" aria-busy="${cleanupBusy}" ${cleanupBusy || cleanupEmpty ? "disabled" : ""}>${escapeHtml(cleanupLabel)}</button>`
+      : "";
+    return `<article class="model-card"><div class="model-head"><div><h3>${escapeHtml(model.model_id)}</h3><span class="muted">${escapeHtml(attempts || "No attempt history")}</span></div><div class="model-head-actions">${cleanup}${badge(model.status)}</div></div><div class="fingerprints"><span>Artifact <code>${escapeHtml(model.artifact_fingerprint || "not finalized")}</code></span><span>Evaluation <code>${escapeHtml(model.evaluation_fingerprint || "not finalized")}</code></span><span>Quality report <code>${escapeHtml(report.status || "not available")}</code></span></div>${scores}</article>`;
   }).join("");
 }
 
@@ -801,6 +818,10 @@ async function applyCloneRequest(req) {
   if (inf.port != null) form.elements.inference_port.value = inf.port;
   if (Array.isArray(inf.arguments)) form.elements.inference_arguments.value = inf.arguments.join("\n");
   if (req.evaluation_tool) form.elements.evaluation_tool.value = req.evaluation_tool;
+  const upload = req.upload || {};
+  if (upload.remote_prefix != null && form.elements.upload_remote_prefix) {
+    form.elements.upload_remote_prefix.value = upload.remote_prefix;
+  }
   updateStageSections();
   updateEvalDatasets();
   if (req.evaluation_dataset) form.elements.evaluation_dataset.value = req.evaluation_dataset;
@@ -850,6 +871,63 @@ async function runAction(action) {
   const result = await api(`/api/runs/${runId}/${action}`, { method: "POST", body: JSON.stringify(request) });
   notify(`${action} accepted for ${result.run_id || state.run.run_id}.`);
   await loadRun(state.run.run_id);
+}
+
+async function cleanupModelArtifacts(modelId) {
+  if (state.cleanupBusy.has(modelId)) return;
+  const model = (state.run?.models || []).find((item) => item.model_id === modelId);
+  const quantizeStatus = String(model?.stages?.quantize || "").toUpperCase();
+  const force = ["PASS", "PASSED", "SUCCESS", "SUCCEEDED"].includes(quantizeStatus);
+  const runId = encodeURIComponent(state.run.run_id);
+  const path = `/api/runs/${runId}/models/${encodeURIComponent(modelId)}/artifacts/cleanup`;
+  let timer = null;
+  state.cleanupBusy.add(modelId);
+  state.cleanupPhase.set(modelId, "Scanning…");
+  renderModels();
+  notify(`Scanning ${modelId} for tensor remnants…`);
+  try {
+    const preview = await api(path, {
+      method: "POST",
+      body: JSON.stringify({ preview: true, force })
+    });
+    if (!preview.files) {
+      state.cleanupEmpty.add(modelId);
+      notify("No quantized tensor remnants were found.");
+      return;
+    }
+    const gib = (Number(preview.bytes || 0) / 1024 ** 3).toFixed(2);
+    const confirmed = await confirmAction(
+      "Delete tensor remnants",
+      `${force ? `This removes the completed quantized artifact for ${modelId}; it will no longer be loadable, evaluable or publishable. ` : ""}Delete ${preview.files} files (${gib} GiB) from ${modelId}? Logs, reports, config and attempt state are preserved.`
+    );
+    if (!confirmed) {
+      notify("Cleanup canceled.");
+      return;
+    }
+    const deleteStarted = Date.now();
+    state.cleanupPhase.set(modelId, "Deleting… 0s");
+    renderModels();
+    notify(`Deleting ${preview.files} files (${gib} GiB)…`);
+    timer = window.setInterval(() => {
+      const seconds = Math.floor((Date.now() - deleteStarted) / 1000);
+      const button = $$("[data-model-action='cleanup']").find((item) => item.dataset.model === modelId);
+      if (button) button.textContent = `Deleting… ${seconds}s`;
+    }, 1000);
+    const result = await api(path, {
+      method: "POST",
+      body: JSON.stringify({ preview: false, force, idempotency_key: `ui-cleanup-${key()}` })
+    });
+    state.cleanupEmpty.add(modelId);
+    notify(`Deleted ${result.files} tensor remnants (${(Number(result.bytes || 0) / 1024 ** 3).toFixed(2)} GiB).`);
+    await loadRun(state.run.run_id);
+  } catch (error) {
+    notify(error.message, true);
+  } finally {
+    if (timer) window.clearInterval(timer);
+    state.cleanupBusy.delete(modelId);
+    state.cleanupPhase.delete(modelId);
+    renderModels();
+  }
 }
 
 function showPreview(payload, title) {
@@ -1128,6 +1206,7 @@ $("#log-follow").addEventListener("change", (event) => {
   if (state.logFollow) { loadLog({ quiet: true }); startLogFollow(); } else stopLogFollow();
 });
 $("#run-actions").addEventListener("click", async (event) => { const action = event.target.closest("[data-action]")?.dataset.action; if (action) try { await runAction(action); } catch (error) { notify(error.message, true); } });
+$("#model-list").addEventListener("click", async (event) => { const button = event.target.closest("[data-model-action='cleanup']"); if (!button) return; try { await cleanupModelArtifacts(button.dataset.model); } catch (error) { notify(error.message, true); } });
 $("#pipeline").addEventListener("click", async (event) => {
   const actionButton = event.target.closest("[data-node-action]");
   if (actionButton) {

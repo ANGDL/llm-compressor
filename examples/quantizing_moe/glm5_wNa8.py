@@ -8,20 +8,6 @@ import sys
 from contextlib import contextmanager
 
 import torch
-from datasets import concatenate_datasets, load_dataset
-from transformers import AutoModelForCausalLM, AutoTokenizer
-
-from llmcompressor import oneshot
-from llmcompressor.logger import LoggerConfig, configure_logger
-from llmcompressor.modeling.glm_moe_dsa import CalibrationGlmMoeDsaMoE  # noqa: F401
-from llmcompressor.modeling.glm_moe_dsa_mtp import attach_mtp_layer
-from llmcompressor.modifiers.gptq import GPTQModifier
-from llmcompressor.modifiers.quantization import QuantizationModifier
-from llmcompressor.modifiers.transform.imatrix import IMatrixGatherer
-from llmcompressor.pipelines.basic import pipeline as basic_pipeline
-from llmcompressor.pipelines.data_free import pipeline as data_free_pipeline
-from llmcompressor.utils import ImatrixFallbackStats
-
 from compressed_tensors.offload import load_offloaded_model
 from compressed_tensors.offload.dispatch import dispatch_model as _dispatch_model
 from compressed_tensors.quantization import QuantizationScheme
@@ -30,6 +16,17 @@ from compressed_tensors.quantization.quant_args import (
     QuantizationStrategy,
     QuantizationType,
 )
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from datasets import concatenate_datasets, load_dataset
+from llmcompressor.logger import LoggerConfig, configure_logger
+from llmcompressor.modeling.glm_moe_dsa import CalibrationGlmMoeDsaMoE  # noqa: F401
+from llmcompressor.modeling.glm_moe_dsa_mtp import GlmMoeDsaOneshot, attach_mtp_layer
+from llmcompressor.modifiers.gptq import GPTQModifier
+from llmcompressor.modifiers.quantization import QuantizationModifier
+from llmcompressor.pipelines.basic import pipeline as basic_pipeline
+from llmcompressor.pipelines.data_free import pipeline as data_free_pipeline
+from llmcompressor.utils import ImatrixFallbackStats
 
 configure_logger(LoggerConfig(console_log_level="DEBUG"))
 
@@ -367,7 +364,6 @@ else:
 
 ignores = [
     # Keep the MTP projection in BF16 for downstream NextN loaders.
-    "re:^mtp\\.eh_proj$",
     "re:.*eh_proj$",
     "re:.*mlp.gate$",
     "re:.*embed_tokens$",
@@ -453,10 +449,6 @@ if args.observer == "imatrix_mse":
     weights_args_8.observer = "imatrix_mse"
     imatrix_fallback_stats = ImatrixFallbackStats()
     imatrix_fallback_stats.install_hooks()
-    imatrix_kwargs = dict(ignore=ignores)
-    if args.pipeline == "sequential":
-        imatrix_kwargs["attach_by_initialize"] = False
-    recipes.append(IMatrixGatherer(**imatrix_kwargs))
     tail_name += "-IMatrix"
 elif args.observer == "mse":
     weights_args_4.observer = "mse"
@@ -496,9 +488,9 @@ oneshot_kwargs = dict(
 
 if args.observer == "imatrix_mse":
     with imatrix_fallback_stats:
-        oneshot(**oneshot_kwargs)
+        GlmMoeDsaOneshot(**oneshot_kwargs)()
 else:
-    oneshot(**oneshot_kwargs)
+    GlmMoeDsaOneshot(**oneshot_kwargs)()
 
 # Save to disk compressed.
 SAVE_NAME = model_id.rstrip("/").split("/")[-1] + tail_name + "-unpacked"

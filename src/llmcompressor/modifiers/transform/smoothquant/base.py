@@ -1,15 +1,15 @@
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal
+from typing import ClassVar, Literal
 
 import torch
 import torch.distributed as dist
 from compressed_tensors.distributed import wait_for_comms
-from compressed_tensors.offload import update_offload_parameter
+from compressed_tensors.offload import disable_onloading, update_offload_parameter
 from compressed_tensors.offload.dist_utils import is_distributed
 from compressed_tensors.utils import match_modules_set, match_named_modules
 from loguru import logger
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, PrivateAttr
 from torch.nn import Module
 from torch.utils._pytree import tree_leaves
 
@@ -103,6 +103,7 @@ class SmoothQuantModifier(Modifier):
     """
 
     requires_calibration_data: bool = True
+    modifies_norms: ClassVar[bool] = True
 
     smoothing_strength: float = 0.5
     mappings: list[tuple | list] | None = None
@@ -115,6 +116,9 @@ class SmoothQuantModifier(Modifier):
         default=None, repr=False
     )
     scales_: dict | None = Field(default=None, repr=False)
+    # layers of the resolved mappings, for memory estimates
+    _smooth_layers: set[Module] = PrivateAttr(default_factory=set)
+    _balance_layers: set[Module] = PrivateAttr(default_factory=set)
 
     def on_initialize(self, state: State, **kwargs) -> bool:
         """
@@ -142,6 +146,10 @@ class SmoothQuantModifier(Modifier):
         self.ignore = [] if not self.ignore else self.ignore
         self.mappings = self._infer_mappings_from_model(state.model)
         self.resolved_mappings_ = self._resolve_mappings(state.model)
+        self._smooth_layers = {m.smooth_layer for m in self.resolved_mappings_}
+        self._balance_layers = {
+            layer for m in self.resolved_mappings_ for layer in m.balance_layers
+        }
         self.scales_ = {}
 
         return True
@@ -154,6 +162,30 @@ class SmoothQuantModifier(Modifier):
 
     def on_calibration_end(self, state: State, event: Event, **kwargs):
         self.remove_hooks()
+
+    def estimate_sequential_memory(
+        self, module: Module, num_tokens: int
+    ) -> tuple[int, int]:
+        """
+        Estimate the per-channel minimum and maximum kept for a smoothed layer (held),
+        and the copy of a balance layer's weight made while smoothing (scratch)
+
+        :param module: module belonging to the subgraph being calibrated
+        :param num_tokens: number of calibration tokens, unused
+        :return: tuple of (held, scratch) bytes
+        """
+        with disable_onloading():
+            weight = getattr(module, "weight", None)
+            if weight is None:
+                return 0, 0
+
+            held, scratch = 0, 0
+            if module in self._smooth_layers:
+                held = 2 * weight.shape[0] * weight.element_size()
+            if module in self._balance_layers:
+                scratch = weight.numel() * weight.element_size()
+
+        return held, scratch
 
     def on_finalize(self, state: State, **kwargs) -> bool:
         """
@@ -169,6 +201,8 @@ class SmoothQuantModifier(Modifier):
             self.scales_.clear()
         if self.resolved_mappings_ is not None:
             self.resolved_mappings_.clear()
+        self._smooth_layers.clear()
+        self._balance_layers.clear()
 
         return True
 

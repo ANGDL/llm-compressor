@@ -18,6 +18,9 @@ MLA_ATTN = "model.layers.1.self_attn"
 K_EQ_V_ATTN = "model.layers.2.self_attn"
 EXPERT = "model.layers.1.mlp.experts"
 V4_ATTN = "layers.3.attn"
+GDN = "model.language_model.layers.5.linear_attn"
+EXAONE_MLP = "transformer.h.6.mlp"
+BAILING_ATTN = "model.layers.7.attention"
 
 # fused groups of a checkpoint mixing the layer types that vLLM packs differently
 FUSED_GROUPS = [
@@ -31,12 +34,19 @@ FUSED_GROUPS = [
     [f"{MLA_ATTN}.{n}" for n in ("q_a_proj", "kv_a_proj_with_mqa", "g_proj")],
     # gemma 4 attention_k_eq_v layer
     [f"{K_EQ_V_ATTN}.q_proj", f"{K_EQ_V_ATTN}.k_proj"],
+    # qwen3.5 gated delta net
+    [f"{GDN}.in_proj_qkv", f"{GDN}.in_proj_z"],
+    [f"{GDN}.in_proj_b", f"{GDN}.in_proj_a"],
     # moe experts
     [f"{EXPERT}.0.gate_proj", f"{EXPERT}.0.up_proj"],
     [f"{EXPERT}.1.gate_proj", f"{EXPERT}.1.up_proj"],
     # deepseek v4 attention and compressor, checkpoint names
     [f"{V4_ATTN}.wq_a", f"{V4_ATTN}.wkv"],
     [f"{V4_ATTN}.compressor.wkv", f"{V4_ATTN}.compressor.wgate"],
+    # exaone 3 and 3.5 mlp
+    [f"{EXAONE_MLP}.c_fc_0", f"{EXAONE_MLP}.c_fc_1"],
+    # bailing moe v3 delta attention
+    [f"{BAILING_ATTN}.{n}" for n in ("q_proj", "k_proj", "v_proj", "b_proj")],
 ]
 UNFUSED = [
     f"{KDA_ATTN}.f_b_proj",
@@ -45,6 +55,11 @@ UNFUSED = [
     f"{MLA_ATTN}.o_proj",
     f"{EXPERT}.0.down_proj",
     f"{V4_ATTN}.wo_b",
+    f"{GDN}.out_proj",
+    f"{EXAONE_MLP}.c_proj",
+    f"{BAILING_ATTN}.f_proj",
+    f"{BAILING_ATTN}.g_proj",
+    f"{BAILING_ATTN}.o_proj",
 ]
 MODULE_NAMES = [name for group in FUSED_GROUPS for name in group] + UNFUSED
 
@@ -115,6 +130,11 @@ def test_model_free_ptq_shares_global_scale(tmp_path):
     for shard, tensors in shards.items():
         save_file(tensors, src / shard)
     weight_map = {name: shard for shard, ts in shards.items() for name in ts}
+    # Bailing MoE V3 f_proj shares q_proj's shard, as in Ling-3.0-flash
+    bailing_shards = {
+        weight_map[f"{BAILING_ATTN}.{n}.weight"] for n in ("q_proj", "f_proj")
+    }
+    assert len(bailing_shards) == 1
     with open(src / "model.safetensors.index.json", "w") as file:
         json.dump({"metadata": {}, "weight_map": weight_map}, file)
     with open(src / "config.json", "w") as file:

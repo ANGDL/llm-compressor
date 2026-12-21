@@ -1,5 +1,6 @@
 import contextlib
 from collections.abc import Callable
+from contextvars import ContextVar
 from functools import partial, wraps
 from typing import Any, ClassVar
 
@@ -14,6 +15,8 @@ from pydantic import BaseModel
 from torch.utils.hooks import RemovableHandle
 
 __all__ = ["HooksMixin"]
+
+_LOCAL_HOOKS_DISABLED = ContextVar("modifier_hooks_disabled", default=False)
 
 
 class HooksMixin(BaseModel):
@@ -51,6 +54,16 @@ class HooksMixin(BaseModel):
 
     @classmethod
     @contextlib.contextmanager
+    def disable_hooks_local(cls):
+        """Disable hooks only in the current independent execution context."""
+        token = _LOCAL_HOOKS_DISABLED.set(True)
+        try:
+            yield
+        finally:
+            _LOCAL_HOOKS_DISABLED.reset(token)
+
+    @classmethod
+    @contextlib.contextmanager
     def disable_hooks(cls, keep: set[RemovableHandle] = frozenset()):
         """
         Disable all hooks across all modifiers. Composing multiple contexts is
@@ -58,13 +71,17 @@ class HooksMixin(BaseModel):
 
         :param keep: optional set of handles to keep enabled
         """
+        # state is global and read from HooksMixin, even when called on a subclass.
+        # Restore the state of any enclosing context on exit
+        restore_disabled = HooksMixin._HOOKS_DISABLED
+        added_keep = set(keep) - HooksMixin._HOOKS_KEEP_ENABLED
         try:
-            cls._HOOKS_DISABLED = True
-            cls._HOOKS_KEEP_ENABLED |= keep
+            HooksMixin._HOOKS_DISABLED = True
+            HooksMixin._HOOKS_KEEP_ENABLED |= added_keep
             yield
         finally:
-            cls._HOOKS_DISABLED = False
-            cls._HOOKS_KEEP_ENABLED -= keep
+            HooksMixin._HOOKS_DISABLED = restore_disabled
+            HooksMixin._HOOKS_KEEP_ENABLED -= added_keep
 
     def register_hook(
         self,
@@ -90,7 +107,7 @@ class HooksMixin(BaseModel):
         def wrapped_hook(*args, **kwargs):
             nonlocal handle
 
-            if (
+            if _LOCAL_HOOKS_DISABLED.get() or (
                 HooksMixin._HOOKS_DISABLED
                 and handle not in HooksMixin._HOOKS_KEEP_ENABLED
             ):

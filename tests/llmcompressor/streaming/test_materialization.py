@@ -29,19 +29,32 @@ from llmcompressor.streaming.materialization import (
 from llmcompressor.streaming.pipeline import _write_remaining_direct_shards
 
 
-def test_streaming_dtype_policy_preserves_control_state_by_default():
-    policy = StreamingDTypePolicy.for_quantized_modules(
-        torch.bfloat16, ("layer.proj",)
+def test_target_install_freezes_parameters():
+    target = torch.nn.Linear(4, 3)
+    assert target.weight.requires_grad
+    groups = TargetWeightLoader._group_tensors(target, parameters=True)
+    sources = {id(original): aliases[0] for original, aliases in groups}
+    values = {
+        aliases[0]: original.detach().clone() for original, aliases in groups
+    }
+
+    installed = TargetWeightLoader._install_parameters(
+        target, groups, sources, values
     )
+
+    assert target.weight.requires_grad is False
+    assert target.bias.requires_grad is False
+    assert all(requires_grad is False for _, requires_grad, _, _ in installed)
+
+
+def test_streaming_dtype_policy_preserves_control_state_by_default():
+    policy = StreamingDTypePolicy.for_quantized_modules(torch.bfloat16, ("layer.proj",))
 
     assert policy.resolve("layer.proj.weight", torch.float32) == torch.bfloat16
     assert policy.resolve("layer.proj.bias", torch.float32) == torch.bfloat16
     assert policy.resolve("layer.attn_sink", torch.float32) == torch.float32
     assert policy.resolve("layer.norm.weight", torch.bfloat16) == torch.bfloat16
-    assert (
-        policy.resolve("layer.experts.weight", torch.int8)
-        == torch.bfloat16
-    )
+    assert policy.resolve("layer.experts.weight", torch.int8) == torch.bfloat16
 
 
 def test_streaming_dtype_policy_allows_model_adapter_override():
@@ -51,16 +64,11 @@ def test_streaming_dtype_policy_allows_model_adapter_override():
         overrides=((r".*\.attention_sink_bias", torch.float32),),
     )
 
-    assert (
-        policy.resolve("layer.attention_sink_bias", torch.bfloat16)
-        == torch.float32
-    )
+    assert policy.resolve("layer.attention_sink_bias", torch.bfloat16) == torch.float32
 
 
 class ScaledIntMaterializer(WeightMaterializer):
-    def dependencies(
-        self, tensor_name: str, metadata: TensorMetadata
-    ) -> list[str]:
+    def dependencies(self, tensor_name: str, metadata: TensorMetadata) -> list[str]:
         return [tensor_name.replace(".weight", ".scale")]
 
     def materialize_cpu(
@@ -291,9 +299,7 @@ def test_default_materializer_rejects_integer_source(sharded_checkpoint):
         (torch.ones(2, 3, dtype=torch.float16), "returned dtype"),
     ],
 )
-def test_rejects_invalid_materializer_output(
-    sharded_checkpoint, result, message
-):
+def test_rejects_invalid_materializer_output(sharded_checkpoint, result, message):
     source = SafetensorsWeightSource(sharded_checkpoint)
 
     with pytest.raises((TypeError, ValueError), match=message):
@@ -307,9 +313,7 @@ def test_rejects_invalid_materializer_output(
 
 def test_materializer_manifest_identity_is_stable_and_dtype_sensitive():
     materializer = CastWeightMaterializer()
-    policy = StreamingDTypePolicy.for_quantized_modules(
-        torch.bfloat16, ("layer.proj",)
-    )
+    policy = StreamingDTypePolicy.for_quantized_modules(torch.bfloat16, ("layer.proj",))
 
     first = materializer.manifest_info(target_dtype=torch.bfloat16)
     second = materializer.manifest_info(target_dtype=torch.bfloat16)
@@ -355,6 +359,89 @@ def test_deepseek_v4_materializer_unpacks_fp4_blocks(tmp_path):
         ),
     )
 
+@pytest.mark.parametrize("materializer_type", [
+    DeepSeekV4WeightMaterializer, DeepSeekV41WeightMaterializer,
+])
+@pytest.mark.parametrize("block_size", [3, 32, 512])
+@pytest.mark.parametrize("dtype", [torch.int8, torch.uint8])
+def test_fp4_cpu_decoding_matches_all_codes_scales_and_partial_blocks(
+    materializer_type, block_size, dtype, monkeypatch
+):
+    materializer = materializer_type()
+    materializer.fp4_block_size = block_size
+    packed = torch.arange(256, dtype=torch.int64).to(torch.uint8).reshape(2, 128)
+    packed = packed.view(dtype)
+    scale_count = (256 + block_size - 1) // block_size
+    scales = torch.arange(2 * scale_count).reshape(2, scale_count)
+    scales = (scales % 9 + 123).to(torch.uint8)
+    table = torch.tensor(materializer._FP4_TABLE)
+    expected = torch.empty(2, 256)
+    raw = packed.to(torch.uint8)
+    expected[:, 0::2] = table[(raw & 15).long()]
+    expected[:, 1::2] = table[(raw >> 4).long()]
+    columns = torch.arange(256) // block_size
+    expected *= materializer._decode_e8m0(scales)[:, columns]
+
+    def unexpected_expansion(*args, **kwargs):
+        raise AssertionError("CPU FP4 scales must not expand to the full weight")
+
+    monkeypatch.setattr(torch.Tensor, "repeat_interleave", unexpected_expansion)
+    actual = materializer._dequantize_fp4(packed, scales)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("materializer_type", [
+    DeepSeekV4WeightMaterializer, DeepSeekV41WeightMaterializer,
+])
+def test_fp4_cpu_decoder_preserves_scale_endpoints_and_noncontiguous_inputs(
+    materializer_type
+):
+    materializer = materializer_type()
+    materializer.fp4_block_size = 2
+    packed = torch.tensor([[0x01, 0x29], [0xF4, 0x98]], dtype=torch.uint8).t()
+    scales = torch.tensor([[0, 255], [127, 128]], dtype=torch.uint8)
+    raw = packed.to(torch.uint8)
+    table = torch.tensor(materializer._FP4_TABLE)
+    expected = torch.empty(2, 4)
+    expected[:, 0::2] = table[(raw & 15).long()]
+    expected[:, 1::2] = table[(raw >> 4).long()]
+    expected *= materializer._decode_e8m0(scales).repeat_interleave(2, -1)
+    actual = materializer._dequantize_fp4(packed, scales)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("shape", [(0, 4), (2, 0)])
+def test_fp4_cpu_decoder_accepts_empty_weights(shape):
+    materializer = DeepSeekV4WeightMaterializer()
+    actual = materializer._dequantize_fp4(
+        torch.empty(shape, dtype=torch.uint8),
+        torch.empty((shape[0], (shape[1] * 2 + 31) // 32), dtype=torch.uint8),
+    )
+    assert actual.shape == (shape[0], shape[1] * 2)
+    assert actual.dtype == torch.float32
+
+
+def test_fp4_invalid_scale_shape_fails_before_allocating_decode_storage(monkeypatch):
+    materializer = DeepSeekV4WeightMaterializer()
+    packed = torch.zeros(2, 16, dtype=torch.uint8)
+
+    def unexpected_decode(*args, **kwargs):
+        raise AssertionError("invalid shape must fail before scale decode")
+
+    monkeypatch.setattr(materializer, "_decode_e8m0", unexpected_decode)
+    with pytest.raises(ValueError, match="scale shape"):
+        materializer._dequantize_fp4(packed, torch.zeros(2, 2, dtype=torch.uint8))
+
+
+def test_fp4_cpu_decoder_keeps_cpu_storage_under_other_default_device():
+    packed = torch.ones(2, 16, dtype=torch.uint8)
+    scale = torch.full((2, 1), 127, dtype=torch.uint8)
+    with torch.device("meta"):
+        result = DeepSeekV4WeightMaterializer()._dequantize_fp4(packed, scale)
+    assert result.device.type == "cpu"
+    torch.testing.assert_close(result[:, 0::2], torch.full((2, 16), 0.5))
+    torch.testing.assert_close(result[:, 1::2], torch.zeros(2, 16))
+
 
 def test_deepseek_v4_materializer_decodes_ue8m0_endpoints():
     decoded = DeepSeekV4WeightMaterializer._decode_e8m0(
@@ -370,25 +457,32 @@ def test_deepseek_v4_materializer_decodes_ue8m0_endpoints():
 def test_deepseek_v4_materializer_raw_output_names_match_sglang_contract(
     mtp_index,
 ):
-    materializer = DeepSeekV4WeightMaterializer(
-        save_raw_checkpoint_format=True
-    )
+    materializer = DeepSeekV4WeightMaterializer(save_raw_checkpoint_format=True)
 
-    assert materializer.output_tensor_name(
-        f"model.mtp.{mtp_index}.ffn.experts.7.w1.weight"
-    ) == f"mtp.{mtp_index}.ffn.experts.7.w1.weight"
-    assert materializer.output_tensor_name(
-        f"model.mtp.{mtp_index}.ffn.shared_experts.w2.weight_scale"
-    ) == f"mtp.{mtp_index}.ffn.shared_experts.w2.scale"
-    assert materializer.output_tensor_name(
-        f"model.mtp.{mtp_index}.lm_head.weight"
-    ) == f"mtp.{mtp_index}.head.weight"
-    assert materializer.output_module_name(
-        f"model.mtp.{mtp_index}.ffn.experts.7.w1"
-    ) == f"mtp.{mtp_index}.ffn.experts.7.w1"
-    assert materializer.output_weight_scale_name(
-        f"mtp.{mtp_index}.ffn.experts.7.w1"
-    ) == f"mtp.{mtp_index}.ffn.experts.7.w1.scale"
+    assert (
+        materializer.output_tensor_name(
+            f"model.mtp.{mtp_index}.ffn.experts.7.w1.weight"
+        )
+        == f"mtp.{mtp_index}.ffn.experts.7.w1.weight"
+    )
+    assert (
+        materializer.output_tensor_name(
+            f"model.mtp.{mtp_index}.ffn.shared_experts.w2.weight_scale"
+        )
+        == f"mtp.{mtp_index}.ffn.shared_experts.w2.scale"
+    )
+    assert (
+        materializer.output_tensor_name(f"model.mtp.{mtp_index}.lm_head.weight")
+        == f"mtp.{mtp_index}.head.weight"
+    )
+    assert (
+        materializer.output_module_name(f"model.mtp.{mtp_index}.ffn.experts.7.w1")
+        == f"mtp.{mtp_index}.ffn.experts.7.w1"
+    )
+    assert (
+        materializer.output_weight_scale_name(f"mtp.{mtp_index}.ffn.experts.7.w1")
+        == f"mtp.{mtp_index}.ffn.experts.7.w1.scale"
+    )
 
 
 @pytest.mark.parametrize("save_raw_checkpoint_format", [False, True])
@@ -603,6 +697,143 @@ def test_transformers_materializer_applies_registered_weight_conversions(
     )
 
 
+def test_transformers_renaming_includes_new_quantization_parameters(tmp_path):
+    with torch.device("meta"):
+        model = torch.nn.Module()
+        model.runtime = torch.nn.Linear(4, 4)
+    path = tmp_path / "model.safetensors"
+    save_file({"serialized.weight": torch.eye(4)}, path)
+    materializer = TransformersWeightMaterializer(
+        CastWeightMaterializer(),
+        model,
+        [WeightRenaming(r"serialized\.", "runtime.")],
+    )
+    materializer.create_source(str(path))
+    assert materializer.output_module_name("runtime") == "serialized"
+    for attribute in (
+        "weight_scale",
+        "weight_zero_point",
+        "weight_packed",
+        "weight_shape",
+    ):
+        name = f"runtime.{attribute}"
+        expected = f"serialized.{attribute}"
+        tensor = torch.ones(4)
+        assert materializer.output_tensor_names(name) == (expected,)
+        assert materializer.prepare_output_tensors(name, tensor)[expected] is tensor
+
+
+def test_transformers_materializer_retries_renaming_for_linearized_targets(tmp_path):
+    class LinearizedModel(torch.nn.Module):
+        base_model_prefix = ""
+
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.language_model = torch.nn.Module()
+            self.model.language_model.layers = torch.nn.ModuleList(
+                [torch.nn.Linear(2, 2, bias=False)]
+            )
+
+    with torch.device("meta"):
+        model = LinearizedModel()
+
+    path = tmp_path / "model.safetensors"
+    save_file({"model.layers.0.weight": torch.eye(2)}, path)
+    materializer = TransformersWeightMaterializer(
+        CastWeightMaterializer(),
+        model,
+        [
+            WeightRenaming(
+                r"^model\.layers\.",
+                "model.language_model.layers.",
+            ),
+            WeightConverter(
+                source_patterns="model.language_model.layers.*.weight",
+                target_patterns="model.language_model.layers.*.fused",
+                operations=[Concatenate(dim=0)],
+            ),
+        ],
+    )
+
+    source = materializer.create_source(str(path))
+
+    assert source.tensor_names() == ("model.language_model.layers.0.weight",)
+    assert materializer.output_tensor_names(
+        "model.language_model.layers.0.weight"
+    ) == ("model.layers.0.weight",)
+    assert materializer.output_tensor_names(
+        "model.language_model.layers.0.weight_scale"
+    ) == ("model.layers.0.weight_scale",)
+
+
+@pytest.mark.parametrize("has_exact_key", [False, True])
+def test_linearized_fallback_preserves_prefixed_weights(tmp_path, has_exact_key):
+    with torch.device("meta"):
+        model = torch.nn.Module()
+        model.base_model_prefix = "model"
+        model.model = torch.nn.Module()
+        model.model.experts = torch.nn.ModuleList(
+            [torch.nn.Linear(2, 2, bias=False)]
+        )
+
+    short = "experts.0.weight"
+    exact = f"model.{short}"
+    tensors = {short: torch.eye(2)}
+    if has_exact_key:
+        tensors[exact] = torch.full((2, 2), 3.0)
+    path = tmp_path / "model.safetensors"
+    save_file(tensors, path)
+    materializer = TransformersWeightMaterializer(
+        CastWeightMaterializer(),
+        model,
+        [
+            WeightConverter(
+                source_patterns="experts.*.weight",
+                target_patterns="experts.fused",
+                operations=[Concatenate(dim=0)],
+            )
+        ],
+    )
+    source = materializer.create_source(str(path))
+    assert source.tensor_names() == ((short, exact) if has_exact_key else (exact,))
+    values = materialize_weights(
+        source, source.tensor_names(), materializer, target_dtype=torch.float32
+    )
+    origin = exact if has_exact_key else short
+    assert torch.equal(values[exact], tensors[origin])
+    assert materializer.output_tensor_names(exact) == (origin,)
+    assert materializer.output_tensor_names(f"{exact}_scale") == (f"{origin}_scale",)
+    if has_exact_key:
+        assert torch.equal(values[short], tensors[short])
+        assert materializer.output_tensor_names(short) == (short,)
+
+
+def test_linearized_fallback_rejects_ambiguous_sources(tmp_path):
+    with torch.device("meta"):
+        model = torch.nn.Module()
+        model.experts = torch.nn.ModuleList([torch.nn.Linear(2, 2, bias=False)])
+
+    path = tmp_path / "model.safetensors"
+    save_file({"a.0.weight": torch.eye(2), "b.0.weight": torch.ones(2, 2)}, path)
+    materializer = TransformersWeightMaterializer(
+        CastWeightMaterializer(),
+        model,
+        [
+            WeightRenaming(r"^[ab]\.", "experts."),
+            WeightConverter(
+                source_patterns="experts.*.weight",
+                target_patterns="experts.fused",
+                operations=[Concatenate(dim=0)],
+            ),
+        ],
+    )
+    with pytest.raises(ValueError, match="Ambiguous") as exc:
+        materializer.create_source(str(path))
+    for name in ("experts.0.weight", "a.0.weight", "b.0.weight"):
+        assert name in str(exc.value)
+
+
 def test_transformers_materializer_restores_checkpoint_names_on_output(tmp_path):
     class ConvertedModel(torch.nn.Module):
         base_model_prefix = ""
@@ -616,9 +847,7 @@ def test_transformers_materializer_restores_checkpoint_names_on_output(tmp_path)
             self.layer.ffn_hc.scale = torch.nn.Parameter(torch.empty(3))
             self.layer.self_attn = torch.nn.Module()
             self.layer.self_attn.forget_gate = torch.nn.Module()
-            self.layer.self_attn.forget_gate.A_log = torch.nn.Parameter(
-                torch.empty(2)
-            )
+            self.layer.self_attn.forget_gate.A_log = torch.nn.Parameter(torch.empty(2))
             self.layer.self_attn.forget_gate.dt_bias = torch.nn.Parameter(
                 torch.empty(2)
             )
@@ -649,12 +878,8 @@ def test_transformers_materializer_restores_checkpoint_names_on_output(tmp_path)
     conversions = [
         WeightRenaming("hc_attn_fn", "attn_hc.fn"),
         WeightRenaming("hc_ffn_scale", "ffn_hc.scale"),
-        WeightRenaming(
-            r"self_attn\.A_log", "self_attn.forget_gate.A_log"
-        ),
-        WeightRenaming(
-            r"self_attn\.dt_bias", "self_attn.forget_gate.dt_bias"
-        ),
+        WeightRenaming(r"self_attn\.A_log", "self_attn.forget_gate.A_log"),
+        WeightRenaming(r"self_attn\.dt_bias", "self_attn.forget_gate.dt_bias"),
         WeightConverter(
             source_patterns=[
                 "self_attn.q_conv1d.weight",
@@ -678,9 +903,7 @@ def test_transformers_materializer_restores_checkpoint_names_on_output(tmp_path)
         target_dtype=torch.float32,
     )
 
-    assert materializer.output_tensor_names("layer.attn_hc.fn") == (
-        "layer.hc_attn_fn",
-    )
+    assert materializer.output_tensor_names("layer.attn_hc.fn") == ("layer.hc_attn_fn",)
     hc_outputs = materializer.prepare_output_tensors(
         "layer.attn_hc.fn", values["layer.attn_hc.fn"]
     )
@@ -689,18 +912,18 @@ def test_transformers_materializer_restores_checkpoint_names_on_output(tmp_path)
     assert materializer.output_tensor_names("layer.ffn_hc.scale") == (
         "layer.hc_ffn_scale",
     )
-    assert materializer.output_tensor_names(
-        "layer.self_attn.forget_gate.A_log"
-    ) == ("layer.self_attn.A_log",)
+    assert materializer.output_tensor_names("layer.self_attn.forget_gate.A_log") == (
+        "layer.self_attn.A_log",
+    )
     a_log_outputs = materializer.prepare_output_tensors(
         "layer.self_attn.forget_gate.A_log",
         values["layer.self_attn.forget_gate.A_log"],
     )
     assert tuple(a_log_outputs) == ("layer.self_attn.A_log",)
     assert torch.equal(a_log_outputs["layer.self_attn.A_log"], a_log)
-    assert materializer.output_tensor_names(
-        "layer.self_attn.forget_gate.dt_bias"
-    ) == ("layer.self_attn.dt_bias",)
+    assert materializer.output_tensor_names("layer.self_attn.forget_gate.dt_bias") == (
+        "layer.self_attn.dt_bias",
+    )
     conv_outputs = materializer.prepare_output_tensors(
         "layer.self_attn.conv1d.weight",
         values["layer.self_attn.conv1d.weight"],
@@ -792,9 +1015,7 @@ def test_kimi_k3_source_normalizes_native_e8m0_scale_to_bytes(tmp_path):
         "language_model.model.layers.1.block_sparse_moe.experts.0.w1.weight_packed"
     )
     scale_name = raw_name.removesuffix("_packed") + "_scale"
-    scale = torch.tensor([127, 128], dtype=torch.uint8).view(
-        torch.float8_e8m0fnu
-    )
+    scale = torch.tensor([127, 128], dtype=torch.uint8).view(torch.float8_e8m0fnu)
     save_file(
         {
             raw_name: torch.tensor([[0x01, 0x29]], dtype=torch.uint8),

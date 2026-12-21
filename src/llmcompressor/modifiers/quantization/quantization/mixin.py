@@ -4,6 +4,7 @@ from copy import deepcopy
 from typing import Any
 
 import torch
+from compressed_tensors.compressors import NVFP4PackedCompressor
 from compressed_tensors.distributed import wait_for_comms
 from compressed_tensors.modeling import (
     IMPL_ATTR,
@@ -54,10 +55,14 @@ from compressed_tensors.quantization.lifecycle.initialize import (
     initialize_qparams,
 )
 from compressed_tensors.quantization.utils import KV_CACHE_TARGETS
+from compressed_tensors.quantization.utils.helpers import is_module_quantized
 from compressed_tensors.utils import match_named_modules
+from compressed_tensors.utils.match import match_targets
+from loguru import logger
 from pydantic import Field, PrivateAttr, field_validator, model_validator
 from torch.utils.hooks import RemovableHandle
 
+from llmcompressor.core import Event, EventType, State, active_session
 from llmcompressor.modifiers.quantization.calibration import (
     apply_calibration_status,
     calibrate_input_hook,
@@ -72,6 +77,9 @@ from llmcompressor.modifiers.quantization.calibration import (
 )
 from llmcompressor.modifiers.quantization.group_size_validation import (
     validate_group_size_divisibility,
+)
+from llmcompressor.modifiers.quantization.quantization.scoped import (
+    CalibrationModuleIndex,
 )
 from llmcompressor.modifiers.quantization.scale_dtype import validate_scale_dtype
 from llmcompressor.modifiers.utils.hooks import HooksMixin
@@ -111,6 +119,11 @@ class QuantizationMixin(HooksMixin):
         `update_qparams(modules, base_name="weight")`.
         See QuantizationModifier.on_event method for example
 
+    NOTE: When no observer is specified, weight observers default to
+        `imatrix_mse` if calibration data is available to the session and
+        `memoryless_minmax` otherwise. Activation observers default to
+        `minmax`.
+
     :param config_groups: dictionary specifying quantization schemes to apply to target
         modules. Modules not matching a scheme target will NOT be quantized.
     :param targets: list of layer names to quantize if a scheme is provided. If unset,
@@ -139,7 +152,9 @@ class QuantizationMixin(HooksMixin):
         and kv_cache_scheme != None, the quantization of kv cache will fail
     :param weight_observer: optional observer name for weight quantization.
         Overrides the default observer specified in the scheme. Valid values
-        include "minmax", "mse", "static_minmax", "memoryless_minmax", "memoryless_mse".
+        include "minmax", "mse", "static_minmax", "memoryless_minmax",
+        "memoryless_mse", and "imatrix_mse". Defaults to "imatrix_mse" when
+        calibration data is available and "memoryless_minmax" otherwise.
     :param input_observer: optional observer name for input activation quantization.
         Overrides the default observer specified in the scheme. Valid values
         include "minmax", "mse", "static_minmax", "memoryless_minmax", "memoryless_mse".
@@ -173,6 +188,7 @@ class QuantizationMixin(HooksMixin):
 
     _calibration_hooks: set[RemovableHandle] = PrivateAttr(default_factory=set)
     _resolved_config: QuantizationConfig | None = PrivateAttr(None)
+    _layerwise_module_index: CalibrationModuleIndex | None = PrivateAttr(None)
 
     @field_validator("targets", mode="before")
     def validate_targets(cls, value: str | list[str]) -> list[str]:
@@ -224,10 +240,7 @@ class QuantizationMixin(HooksMixin):
 
     @property
     def resolved_config(self) -> QuantizationConfig:
-        """
-        Quantization config needs to be resolved just once based on
-        scheme and config_groups inputs.
-        """
+        """Return the persistent configuration used by streaming residency windows."""
         if self._resolved_config is None:
             self._resolved_config = self.resolve_quantization_config()
         return self._resolved_config
@@ -240,29 +253,29 @@ class QuantizationMixin(HooksMixin):
         Use this property instead of the targets field, as targets can
         also come from config_groups depending on how recipe is configured.
         """
-        targets = set()
-        for config_group in self.resolved_config.config_groups.values():
-            for target in config_group.targets:
-                targets.add(target)
+        return _resolved_targets(self.resolve_quantization_config())
 
-        if self.resolved_config.kv_cache_scheme is not None:
-            # TODO: decouple reliance on this regex for matching attention
-            targets.update(KV_CACHE_TARGETS)
-
-        return targets
-
-    def initialize_quantization(self, model: torch.nn.Module):
+    def initialize_quantization(self, state: State | torch.nn.Module):
         """
         Attach quantization schemes to modules in the model according to
         the quantization config specified on this modifier
 
-        :param model: model to attach schemes and observers to
+        :param state: session state holding the model to attach schemes and
+            observers to. Observer defaults are resolved according to
+            ``state.has_calibration_data``
         """
+        if isinstance(state, torch.nn.Module):
+            state = State(model=state)
+        model = state.model
+        config = self.resolve_quantization_config(
+            has_calibration_data=state.has_calibration_data
+        )
+        self._resolved_config = config
+        targets = _resolved_targets(config)
 
-        for _, module in match_named_modules(model, self.resolved_targets, self.ignore):
+        for _, module in match_named_modules(model, targets, self.ignore):
             reset_quantization_status(module)  # reset any previously applied qconfigs
 
-        config = self.resolved_config
         if (
             config.kv_cache_scheme is not None
             and config.kv_cache_scheme.strategy == QuantizationStrategy.CHANNEL
@@ -281,10 +294,15 @@ class QuantizationMixin(HooksMixin):
         model.apply(set_quantization_scale_dtype)
 
         if not self.bypass_divisibility_checks:
-            validate_group_size_divisibility(model, self.resolved_targets, self.ignore)
+            validate_group_size_divisibility(model, targets, self.ignore)
 
         # disable quantization until calibration
         model.apply(disable_quantization)
+        self._layerwise_module_index = (
+            CalibrationModuleIndex(model)
+            if getattr(active_session().state, "layerwise_calibration", False)
+            else None
+        )
 
     def _apply_channel_kv_cache_scheme(
         self,
@@ -413,10 +431,133 @@ class QuantizationMixin(HooksMixin):
         :param model: model to end calibration for
         """
         self.remove_hooks(self._calibration_hooks)
-        for _, module in match_named_modules(model, self.resolved_targets, self.ignore):
+        modules = dict(match_named_modules(model, self.resolved_targets, self.ignore))
+
+        # observer statistics are consumed when qparams are updated. Modules which
+        # still have statistics were never passed to `on_sequential_epoch_end`, for
+        # example modules which are traced through rather than called by a sequential
+        # subgraph (e.g. attention when using `sequential_targets="Linear"`)
+        remaining = {
+            name: module
+            for name, module in modules.items()
+            if _has_observer_statistics(module)
+        }
+        if len(remaining) > 0:
+            module_types = sorted(
+                {type(module).__name__ for module in remaining.values()}
+            )
+            logger.warning(
+                f"Found {len(remaining)} modules of type(s) {module_types} which were "
+                "calibrated but not quantized. This can occur when setting highly "
+                "granular sequential targets. Consider setting less granular "
+                "sequential targets for better performance. Quantizing remaining "
+                "modules now."
+            )
+            self.on_sequential_epoch_end(
+                active_session().state,
+                Event(type_=EventType.SEQUENTIAL_EPOCH_END),
+                modules=remaining,
+            )
+
+        for module in modules.values():
             freeze_module_quantization(module)  # remove observers
 
         model.apply(enable_quantization)  # keep quantization enabled
+
+    def start_layerwise_calibration(
+        self,
+        state: State | torch.nn.Module,
+        model: torch.nn.Module | list[torch.nn.Module],
+        modules: dict[str, torch.nn.Module] | None = None,
+        *,
+        hook_registry: set[RemovableHandle] | None = None,
+    ):
+        """
+        Set up quantization for a subset of resident modules after loading or
+        decompression. Applies quantization config scoped to the given
+        modules, then initializes observers, calibration hooks, and fuses
+        weight observers.
+
+        :param state: session state, used to resolve observer defaults
+            according to ``state.has_calibration_data``
+        :param model: the full model (needed for config application)
+        :param modules: modules in the current subgraph, keyed by qualified names.
+            The legacy ``(model, module_list)`` call retains the persistent
+            streaming configuration.
+        :param hook_registry: optional per-window hook collection
+        """
+        hooks = self._calibration_hooks if hook_registry is None else hook_registry
+        if modules is None:
+            modules = model
+            model = state
+            config = self.resolved_config
+        else:
+            config = self.resolve_quantization_config(
+                has_calibration_data=state.has_calibration_data
+            )
+            self._resolved_config = config
+            modules = list(modules.values())
+        scoped_model = model
+        original_scheme_targets = {}
+        previous_schemes = {}
+        if config.kv_cache_scheme is None:
+            if self._layerwise_module_index is None:
+                self._layerwise_module_index = CalibrationModuleIndex(model)
+            scoped_model = self._layerwise_module_index.scoped_model(model, modules)
+            config = deepcopy(config)
+            for scheme in config.config_groups.values():
+                targets = scheme.targets
+                matched_targets = set(
+                    target
+                    for name, module in scoped_model.named_modules()
+                    for target in match_targets(name, module, targets)
+                )
+                scheme.targets = [
+                    target for target in targets if target in matched_targets
+                ]
+                original_scheme_targets[tuple(scheme.targets)] = targets
+            config.config_groups = {
+                name: scheme
+                for name, scheme in config.config_groups.items()
+                if scheme.targets
+            }
+            previous_schemes = {
+                module: getattr(module, "quantization_scheme", None)
+                for module in modules
+            }
+        apply_quantization_config(
+            scoped_model, config, allowed_modules=set(modules), show_progress=False
+        )
+        from llmcompressor.modifiers.qad import QADModifier
+
+        weight_modules = [
+            module
+            for module in modules
+            if is_module_quantized(module)
+            and module.quantization_scheme.weights is not None
+        ]
+        for modifier in active_session().lifecycle.recipe.modifiers:
+            if isinstance(modifier, QADModifier) and modifier.reobserve_weights:
+                modifier._override_weight_observers(weight_modules)
+        for module in modules:
+            scheme = getattr(module, "quantization_scheme", None)
+            if scheme is not None and scheme is not previous_schemes.get(module):
+                targets = original_scheme_targets.get(tuple(scheme.targets))
+                if targets is not None:
+                    scheme.targets = list(targets)
+            if is_module_quantized(module):
+                set_quantization_scale_dtype(module)
+                self._initialize_observers(module)
+                hooks.update(self._initialize_hooks(module))
+                apply_calibration_status(module)
+        fuse_weight_observers(model, modules)
+
+    def end_layerwise_calibration(self, modules: list[torch.nn.Module]) -> None:
+        """Release the active group's calibration hooks and freeze its observers."""
+        self.remove_hooks(self._calibration_hooks)
+        self._calibration_hooks.clear()
+        for module in modules:
+            freeze_module_quantization(module)
 
     def sync_obs_act_stats(self, modules: Iterator[torch.nn.Module]):
         """
@@ -451,7 +592,7 @@ class QuantizationMixin(HooksMixin):
             self.requires_calibration_data = True
             return self
 
-        for scheme in self.resolved_config.config_groups.values():
+        for scheme in self.resolve_quantization_config().config_groups.values():
             if scheme.weights is not None:
                 if scheme.weights.observer in (
                     "imatrix_mse",
@@ -482,13 +623,24 @@ class QuantizationMixin(HooksMixin):
             and self.kv_cache_scheme is None
         )
 
-    def resolve_quantization_config(self) -> QuantizationConfig:
+    def resolve_quantization_config(
+        self, has_calibration_data: bool = False
+    ) -> QuantizationConfig:
         """
         Returns the quantization config specified by this modifier
+
+        :param has_calibration_data: whether calibration data will be available
+            to this modifier. If True, the default weight observer is
+            ``imatrix_mse``, which weights quantization error by per-channel
+            activation importance; otherwise the default is
+            ``memoryless_minmax``
         """
         scheme = self.scheme
         targets = self.targets
-        config_groups = self.config_groups
+        # work on a copy so that the fields specified on this modifier are
+        # left untouched and resolution can be repeated with different
+        # `has_calibration_data` values
+        config_groups = deepcopy(self.config_groups)
         kv_cache_scheme = self.kv_cache_scheme
         ignore = self.ignore
 
@@ -512,7 +664,9 @@ class QuantizationMixin(HooksMixin):
                     )
 
                 # Apply observer overrides if specified
-                scheme_obj = self._apply_observer_overrides(scheme_obj)
+                scheme_obj = self._apply_observer_overrides(
+                    scheme_obj, has_calibration_data
+                )
 
                 group_name = f"group_{idx}"
                 config_groups[group_name] = scheme_obj
@@ -520,13 +674,15 @@ class QuantizationMixin(HooksMixin):
         if config_groups is None or len(config_groups) == 0:
             default_quant_scheme = QuantizationScheme(targets=targets)
             # Apply observer overrides to default scheme as well
-            default_quant_scheme = self._apply_observer_overrides(default_quant_scheme)
+            default_quant_scheme = self._apply_observer_overrides(
+                default_quant_scheme, has_calibration_data
+            )
             config_groups = {"group_0": default_quant_scheme}
         elif scheme is None:
             # Apply observer overrides to all config groups when config_groups
             # was provided directly (not derived from scheme)
             for scheme_obj in config_groups.values():
-                self._apply_observer_overrides(scheme_obj)
+                self._apply_observer_overrides(scheme_obj, has_calibration_data)
 
         for scheme_obj in config_groups.values():
             for args_name in (
@@ -546,13 +702,20 @@ class QuantizationMixin(HooksMixin):
         )
 
     def _apply_observer_overrides(
-        self, scheme: QuantizationScheme
+        self, scheme: QuantizationScheme, has_calibration_data: bool = False
     ) -> QuantizationScheme:
         """
         Apply observer overrides from weight_observer, input_observer, output_observer,
         or observer dict to the quantization scheme.
 
+        Weight observers default to ``imatrix_mse`` when calibration data is
+        available (so that activation importance can be accumulated) and to
+        ``memoryless_minmax`` otherwise. Activation observers default to
+        ``minmax``.
+
         :param scheme: QuantizationScheme to modify
+        :param has_calibration_data: whether calibration data will be available
+            to this modifier
         :return: Modified QuantizationScheme with observers applied
         """
         # Validate that both individual params and dict are not specified
@@ -580,26 +743,61 @@ class QuantizationMixin(HooksMixin):
             output_obs = self.observer.get("output", output_obs)
 
         # Apply observers to QuantizationArgs if specified
+        # (modifier arg, scheme attribute, default observer, display name)
         update_map = [
-            (weight_obs, "weights", "memoryless_minmax"),
-            (input_obs, "input_activations", "minmax"),
-            (output_obs, "output_activations", "minmax"),
+            (weight_obs, "weights", None, "weight"),
+            (input_obs, "input_activations", "minmax", "input activation"),
+            (output_obs, "output_activations", "minmax", "output activation"),
         ]
 
-        for obs_value, scheme_attr, default_obs in update_map:
+        for obs_value, scheme_attr, default_obs, display_name in update_map:
             q_args = getattr(scheme, scheme_attr, None)
             if q_args is None:
                 continue
-            elif obs_value is None:
+            if scheme_attr == "weights":
+                default_obs = self._default_weight_observer(
+                    has_calibration_data, scheme
+                )
+            if obs_value is None:
                 if (
                     q_args.observer is not None
                     and "observer" in q_args.model_fields_set
                 ):
+                    if q_args.observer != default_obs:
+                        _log_observer_default_override(
+                            display_name, default_obs, q_args.observer
+                        )
                     continue
                 obs_value = None if q_args.dynamic is True else default_obs
+            elif obs_value != default_obs:
+                _log_observer_default_override(display_name, default_obs, obs_value)
             q_args.observer = obs_value
 
         return scheme
+
+    def _default_weight_observer(
+        self, has_calibration_data: bool, scheme: QuantizationScheme
+    ) -> str:
+        """Select the default observer based on calibration data and weight format."""
+        if has_calibration_data:
+            modifiers = active_session().lifecycle.recipe.modifiers
+            if any(modifier is self for modifier in modifiers):
+                from llmcompressor.modifiers.transform.awq import AWQModifier
+
+                # AWQ spins up its own observers so the quantizations shouldn't
+                # default to imat unless AWQ is updated to use real observers
+                if any(isinstance(modifier, AWQModifier) for modifier in modifiers):
+                    return "memoryless_minmax"
+
+            # Use the compressor's scheme predicate to keep NVFP4 detection in
+            # sync with the packed format. Linear is a supported module type.
+            if NVFP4PackedCompressor.can_compress(torch.nn.Linear, scheme):
+                return "nvfp4_expanded_imatrix"
+
+        # The imatrix observer weights quantization error by per-channel
+        # activation importance, which can only be accumulated when
+        # calibration data is available.
+        return "imatrix_mse" if has_calibration_data else "memoryless_minmax"
 
     def _initialize_observers(self, module: torch.nn.Module):
         if not hasattr(module, "quantization_scheme"):
@@ -664,3 +862,47 @@ class QuantizationMixin(HooksMixin):
             hooks.add(self.register_hook(module, calibrate_output_hook, "forward"))
 
         return hooks
+
+
+def _has_observer_statistics(module: torch.nn.Module) -> bool:
+    return any(
+        getattr(observer, "has_statistics", False)
+        for base_name in ACTIVATION_OBS + ("weight",)
+        if (observer := getattr(module, f"{base_name}_observer", None)) is not None
+    )
+
+
+def _resolved_targets(config: QuantizationConfig) -> set[str]:
+    """
+    Set of all targets specified by a quantization config, i.e. all unique
+    targets listed in its config groups, plus the KV cache targets when a
+    kv cache scheme is present
+    """
+    targets = set()
+    for config_group in config.config_groups.values():
+        for target in config_group.targets:
+            targets.add(target)
+
+    if config.kv_cache_scheme is not None:
+        # TODO: decouple reliance on this regex for matching attention
+        targets.update(KV_CACHE_TARGETS)
+
+    return targets
+
+
+def _log_observer_default_override(
+    quantization_target: str, default_observer: str, observer: str
+):
+    """
+    Log when a default observer is overridden by an observer specified
+    through the recipe, either at the modifier level (weight_observer,
+    input_observer, output_observer, observer dict) or in a quantization
+    scheme
+    """
+    logger.info(
+        "Overriding default {} observer '{}' with '{}'",
+        quantization_target,
+        default_observer,
+        observer,
+        log_once=True,
+    )

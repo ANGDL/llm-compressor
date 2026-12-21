@@ -10,7 +10,14 @@ from compressed_tensors.quantization import (
 )
 from compressed_tensors.quantization.lifecycle.forward_helpers import _is_fp8_supported
 from compressed_tensors.utils.impl_backend import ImplBackend
-from compressed_tensors.utils.triton import HAS_TRITON, tl, triton, triton_req
+from compressed_tensors.utils.triton import (
+    HAS_TRITON,
+    tl,
+    tldevice,
+    triton,
+    triton_req,
+)
+from torch.profiler import record_function
 
 from llmcompressor.modifiers.gptq.helpers import (
     GPTQ_PRECISION,
@@ -19,9 +26,11 @@ from llmcompressor.modifiers.gptq.helpers import (
     column_scale_window,
     factorize_hessian,
     get_triton_gptq_config,
-    make_empty_hessian,
     make_empty_gptq_statistics,
+    make_empty_hessian,
+    permute_weight_columns,
 )
+from llmcompressor.utils.hardware_ops import optional_hardware_backend
 from llmcompressor.utils.triton_backend import is_triton_disabled
 
 __all__ = [
@@ -30,6 +39,8 @@ __all__ = [
     "make_empty_hessian",
     "quantize_weight",
 ]
+
+_ERROR_PROPAGATION_CHUNK = 512
 
 
 def _quantize_weight_batched(
@@ -41,7 +52,9 @@ def _quantize_weight_batched(
     quant_args: QuantizationArgs,
     blocksize: int = 128,
     percdamp: float = 0.01,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    *,
+    consume_inputs: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Quantize a batch of weights according to the GPTQ algorithm.
 
@@ -53,6 +66,7 @@ def _quantize_weight_batched(
     :param quant_args: quantization arguments used to find quantization parameters
     :param blocksize: chunk size of quantization updates
     :param percdamp: dampening factor on hessian diagonal
+    :param consume_inputs: allow overwriting disposable weights and Hessians
     :return: quantized weights, per-batch losses, and RTN fallback flags
     """
     if weights.ndim != 3 or hessians.ndim != 3:
@@ -65,18 +79,20 @@ def _quantize_weight_batched(
     actorder = quant_args.actorder
     final_dtype = weights.dtype
     device = weights.device
-    # The caller provides a disposable stacked weight tensor, so use it as the
-    # working buffer when it is already FP32 instead of allocating another copy.
-    W = weights.detach().to(device=device, dtype=GPTQ_PRECISION).clone()
-    # The stacked Hessian is the disposable working buffer.
-    H = hessians.detach().to(device=device, dtype=GPTQ_PRECISION).clone()
+    W = weights.detach().to(
+        device=device, dtype=GPTQ_PRECISION, copy=not consume_inputs
+    )
+    H = hessians.detach().to(
+        device=device, dtype=GPTQ_PRECISION, copy=not consume_inputs
+    )
     del weights, hessians
     scale = scale.to(device=device)
     zero_point = zero_point.to(device=device)
     if global_scale is not None:
         global_scale = global_scale.to(device=device)
 
-    W, H, perm = apply_activation_ordering(W, H, quant_args.actorder)
+    with record_function("gptq.actorder"):
+        W, H, perm = apply_activation_ordering(W, H, quant_args.actorder)
     # handle g_idx
     g_idx = None
     if strategy in (
@@ -97,44 +113,51 @@ def _quantize_weight_batched(
 
     losses = torch.zeros(batch_size, num_rows, device=device)
     used_rtn_fallback = torch.zeros(batch_size, dtype=torch.bool, device=device)
-    Hinv = factorize_hessian(W, H, percdamp, used_rtn_fallback)
+    with record_function("gptq.factorize_hessian"):
+        Hinv = factorize_hessian(W, H, percdamp, used_rtn_fallback)
     # See section 3.4 of https://arxiv.org/abs/2203.07259
-    for i1 in range(0, num_columns, blocksize):
-        i2 = min(i1 + blocksize, num_columns)
+    with record_function("gptq.block_update"):
+        for i1 in range(0, num_columns, blocksize):
+            i2 = min(i1 + blocksize, num_columns)
 
-        W1 = W[:, :, i1:i2].clone()
-        Q1 = torch.zeros_like(W1)
-        Err1 = torch.zeros_like(W1)
-        losses1 = torch.zeros_like(W1)
-        Hinv1 = Hinv[:, i1:i2, i1:i2]
+            W1 = W[:, :, i1:i2].clone()
+            Q1 = torch.zeros_like(W1)
+            Err1 = torch.zeros_like(W1)
+            losses1 = torch.zeros_like(W1)
+            Hinv1 = Hinv[:, i1:i2, i1:i2]
 
-        gptq_block_update(
-            W1,
-            Hinv1,
-            Q1,
-            Err1,
-            losses1,
-            scale=scale,
-            zero_point=zero_point,
-            global_scale=global_scale,
-            g_idx=g_idx,
-            quant_args=quant_args,
-            i1=i1,
-        )
+            gptq_block_update(
+                W1,
+                Hinv1,
+                Q1,
+                Err1,
+                losses1,
+                scale=scale,
+                zero_point=zero_point,
+                global_scale=global_scale,
+                g_idx=g_idx,
+                quant_args=quant_args,
+                i1=i1,
+            )
 
-        # propagate block error
-        W[:, :, i1:i2] = Q1
-        losses += torch.sum(losses1, 2) / 2
+            # propagate block error
+            W[:, :, i1:i2] = Q1
+            losses += torch.sum(losses1, 2) / 2
 
-        w_err = torch.bmm(Err1, Hinv[:, i1:i2, i2:])
-        W[:, :, i2:] -= w_err
+            # Bound the temporary error block. Propagating the whole
+            # remaining width can allocate several GiB for a large batched
+            # window even when enough memory remains fragmented.
+            for start in range(i2, num_columns, _ERROR_PROPAGATION_CHUNK):
+                end = min(start + _ERROR_PROPAGATION_CHUNK, num_columns)
+                W[:, :, start:end] -= torch.bmm(
+                    Err1, Hinv[:, i1:i2, start:end]
+                )
+            del W1, Q1, Err1, losses1, Hinv1
 
     if perm is not None:
-        # restore original permutation
-        # Release block-local tensors before allocating the restored output.
-        del W1, Q1, Err1, losses1, Hinv1, w_err
-        invperm = torch.argsort(perm, dim=-1)
-        W = torch.gather(W, -1, invperm.unsqueeze(-2).expand(-1, num_rows, -1))
+        with record_function("gptq.restore_actorder"):
+            invperm = torch.argsort(perm, dim=-1)
+            permute_weight_columns(W, invperm)
 
     return W.to(final_dtype), losses.sum(dim=1), used_rtn_fallback
 
@@ -178,6 +201,7 @@ def quantize_weight(*args, **kwargs):
     return _quantize_weight_batched(*args, **kwargs)
 
 
+@optional_hardware_backend("gptq_block_update", contract_version=1)
 @ImplBackend.entrypoint("gptq_block_update")
 def gptq_block_update(
     W1: torch.Tensor,
@@ -321,7 +345,7 @@ def fused_gptq_block_update(
         raise RuntimeError("Triton is unavailable")
     if (
         work.dim() != 3
-        or work.device.type != "cuda"
+        or work.device.type not in ("cuda", "xpu")
         or work.dtype != torch.float32
         or hinv.dtype != torch.float32
         or quantized.dtype != torch.float32
@@ -358,7 +382,10 @@ def fused_gptq_block_update(
     if has_zp:
         zero_point = zero_point.to(torch.float32)
 
-    block_rows = 16
+    is_xpu = work.device.type == "xpu"
+    block_rows = 8 if is_xpu else 16
+    num_warps = 8 if is_xpu else 4
+    num_stages = 1 if is_xpu else 2
     _gptq_block_update_kernel[(batch, triton.cdiv(out_rows, block_rows))](
         work,
         hinv,
@@ -381,8 +408,8 @@ def fused_gptq_block_update(
         HAS_ZP=has_zp,
         USE_FP8_E4B15=use_fp8_e4b15,
         BLOCK_ROWS=block_rows,
-        num_warps=4,
-        num_stages=2,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
 
 
@@ -453,7 +480,7 @@ if HAS_TRITON:
                 other=1.0,
             ).to(tl.float32)
             scale = tl.maximum(scale, 1.1754943508222875e-38)
-            normalized = tl.extra.cuda.libdevice.div_rn(weight_column, scale)
+            normalized = tldevice.div_rn(weight_column, scale)
             if HAS_ZP:
                 zp = tl.load(
                     zp_ptr
@@ -467,7 +494,7 @@ if HAS_TRITON:
 
             clamped = tl.clamp(normalized, q_min, q_max)
             if QUANT_TYPE == 0:
-                rounded = tl.extra.cuda.libdevice.rint(clamped)
+                rounded = tldevice.rint(clamped)
             elif QUANT_TYPE == 1:
                 absolute = tl.abs(clamped)
                 magnitude = tl.where(
@@ -525,11 +552,11 @@ if HAS_TRITON:
                 quantized_column = (rounded * scale_value).to(tl.float16).to(tl.float32)
             else:
                 if HAS_ZP:
-                    quantized_column = tl.extra.cuda.libdevice.mul_rn(
-                        tl.extra.cuda.libdevice.sub_rn(rounded, zp), scale
+                    quantized_column = tldevice.mul_rn(
+                        tldevice.sub_rn(rounded, zp), scale
                     )
                 else:
-                    quantized_column = tl.extra.cuda.libdevice.mul_rn(rounded, scale)
+                    quantized_column = tldevice.mul_rn(rounded, scale)
 
             diagonal = tl.load(
                 hinv_ptr
@@ -537,8 +564,8 @@ if HAS_TRITON:
                 + column * stride_h_r
                 + column * stride_h_c,
             ).to(tl.float32)
-            error = tl.extra.cuda.libdevice.div_rn(
-                tl.extra.cuda.libdevice.sub_rn(weight_column, quantized_column),
+            error = tldevice.div_rn(
+                tldevice.sub_rn(weight_column, quantized_column),
                 diagonal,
             )
             q_offsets = (
@@ -557,7 +584,7 @@ if HAS_TRITON:
                 + cols_i64 * stride_h_c,
             ).to(tl.float32)
             tail = cols[None, :] > column
-            update = tl.extra.cuda.libdevice.mul_rn(error[:, None], hinv_row[None, :])
-            work = tl.where(tail, tl.extra.cuda.libdevice.sub_rn(work, update), work)
+            update = tldevice.mul_rn(error[:, None], hinv_row[None, :])
+            work = tl.where(tail, tldevice.sub_rn(work, update), work)
 
         tl.store(work_ptr + work_offsets, work, mask=row_mask[:, None])

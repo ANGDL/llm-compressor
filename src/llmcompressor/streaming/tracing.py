@@ -4,15 +4,21 @@ from __future__ import annotations
 
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
-from itertools import chain
+from dataclasses import dataclass, replace
+from itertools import chain, groupby
 from typing import Any, Iterator
 
 import torch
+from compressed_tensors.utils import patch_attr
 from torch import nn
 from torch.fx import Graph
 
-from llmcompressor.pipelines.sequential.helpers import Subgraph, trace_consumed_names
+from llmcompressor.pipelines.sequential.helpers import (
+    SPECIALIZED_INPUT_META_KEY,
+    Subgraph,
+    partition_graph,
+    trace_consumed_names,
+)
 from llmcompressor.pipelines.sequential.plan import (
     SequentialExecutionPlan,
     trace_sequential_plan,
@@ -24,6 +30,12 @@ from llmcompressor.utils.helpers import (
 )
 
 from .checkpoint import CheckpointWeightSource
+from .execution import (
+    StreamingExecutionDescriptor,
+    describe_streaming_execution,
+    fingerprint_execution_graph,
+    streaming_input_contract,
+)
 from .loading import SubgraphWeightSession, TargetWeightLoader
 from .materialization import StreamingDTypePolicy, WeightMaterializer
 
@@ -36,15 +48,30 @@ class _PrefixDependencyDetected(RuntimeError):
         self.module_name = module_name
 
 
+@contextmanager
+def _traced_runtime_context():
+    """Keep model runtime branches aligned with the FX tracing contract."""
+
+    compiler = getattr(torch, "compiler", None)
+    with ExitStack() as stack:
+        for flag in ("_is_compiling_flag", "_is_exporting_flag"):
+            if compiler is not None and hasattr(compiler, flag):
+                stack.enter_context(patch_attr(compiler, flag, True))
+        yield
+
+
 def _project_through_target(
     subgraph: Subgraph,
     target_name: str,
     required_output_names: set[str] | None = None,
+    *,
+    additional_targets: Sequence[str] = (),
 ) -> Subgraph:
     """Keep the target and dependencies needed by later streaming partitions."""
 
     nodes_by_name = {}
-    target_node = None
+    target_nodes = {}
+    target_names = {target_name, *additional_targets}
     for node in subgraph.graph.nodes:
         if node.op == "output":
             if required_output_names is None:
@@ -54,10 +81,13 @@ def _project_through_target(
                 )
             break
         nodes_by_name[node.name] = node
-        if node.op == "call_module" and str(node.target) == target_name:
-            target_node = node
-    if target_node is None:
-        raise ValueError(f"Target {target_name!r} is absent from traced partition")
+        if node.op == "call_module" and str(node.target) in target_names:
+            target_nodes[str(node.target)] = node
+    missing = target_names - target_nodes.keys()
+    if missing:
+        raise ValueError(
+            f"Targets {sorted(missing)!r} are absent from traced partition"
+        )
 
     output_nodes = {
         name: node
@@ -65,8 +95,19 @@ def _project_through_target(
         if name in (required_output_names or ())
     }
     if not output_nodes:
+        target_node = target_nodes[target_name]
         output_nodes[target_node.name] = target_node
-    required_nodes = {target_node, *output_nodes.values()}
+    required_nodes = {*target_nodes.values(), *output_nodes.values()}
+    required_nodes.update(
+        node
+        for node in nodes_by_name.values()
+        if (
+            node.op == "call_method"
+            and str(node.target).endswith("_")
+            and not str(node.target).startswith("__")
+        )
+        or (node.op == "call_function" and node.is_impure())
+    )
     pending = list(required_nodes)
     while pending:
         for dependency in pending.pop().all_input_nodes:
@@ -92,6 +133,24 @@ def _project_through_target(
     )
 
 
+def _split_target_subgraph(
+    model: nn.Module, subgraph: Subgraph, target_names: Sequence[str]
+) -> list[Subgraph]:
+    """Assign each operation to exactly one target slice in execution order."""
+    targets = set(target_names)
+    partitions = [[]]
+    seen_targets = []
+    for node in subgraph.graph.nodes:
+        if node.op == "call_module" and str(node.target) in targets:
+            if seen_targets:
+                partitions.append([])
+            seen_targets.append(str(node.target))
+        partitions[-1].append(node)
+    if tuple(seen_targets) != tuple(target_names):
+        raise ValueError("Projected target order differs from the sequential plan")
+    return partition_graph(model, partitions)
+
+
 def _move_tensors(value: Any, device: torch.device) -> Any:
     if isinstance(value, torch.Tensor):
         return value.to(device)
@@ -115,8 +174,28 @@ class TracedBoundaryAdapter:
     device: torch.device
     dtype: torch.dtype
     _target_subgraphs: tuple[Subgraph, ...]
+    persistent_modules: tuple[str, ...] = ()
     _prefix_runtime_modules: tuple[str, ...] | None = None
     _prefix_runtime_parameters: tuple[str, ...] | None = None
+    execution: StreamingExecutionDescriptor | None = None
+    input_contract: Any = None
+    specialized_input_names: tuple[str, ...] = ()
+
+    def _input_contract(self, batch):
+        return {
+            name: streaming_input_contract(
+                value, specialize_numeric=name in self.specialized_input_names
+            )
+            for name, value in batch.items()
+        }
+
+    def _validate_input_contract(self, batch):
+        if not isinstance(batch, Mapping):
+            raise TypeError("Traced streaming calibration batches must be mappings")
+        if self.input_contract is not None and (
+            self._input_contract(batch) != self.input_contract
+        ):
+            raise ValueError("Calibration inputs differ from the traced input contract")
 
     @property
     def targets(self) -> tuple[str, ...]:
@@ -130,6 +209,21 @@ class TracedBoundaryAdapter:
     def target_subgraphs(self):
         return self._target_subgraphs
 
+    @property
+    def target_groups(self) -> tuple[tuple[int, ...], ...]:
+        """Return consecutive target indices owned by one traced subgraph."""
+
+        groups: list[list[int]] = []
+        previous_subgraph_index = None
+        for target_index, subgraph_index in enumerate(
+            self.plan.target_subgraph_indices
+        ):
+            if subgraph_index != previous_subgraph_index:
+                groups.append([])
+                previous_subgraph_index = subgraph_index
+            groups[-1].append(target_index)
+        return tuple(tuple(group) for group in groups)
+
     def calibration_boundaries(
         self, batches: Sequence[Mapping[str, Any]] | Any
     ) -> Iterator[dict[str, Any]]:
@@ -142,8 +236,9 @@ class TracedBoundaryAdapter:
                 sample_batch = next(batch_iterator)
             except StopIteration as error:
                 raise ValueError("Streaming calibration batches are empty") from error
-            self._prefix_runtime_parameters = (
-                self._declared_runtime_parameters("prefix")
+            self._validate_input_contract(sample_batch)
+            self._prefix_runtime_parameters = self._declared_runtime_parameters(
+                "prefix"
             )
             self._prefix_runtime_modules = self._discover_prefix_runtime_modules(
                 prefix, sample_batch
@@ -156,27 +251,17 @@ class TracedBoundaryAdapter:
                     device=self.device,
                     dtype=self.dtype,
                     include_modules=self._prefix_runtime_modules,
+                    include_parameters=self._prefix_runtime_parameters or (),
                 )
             )
-            if self._prefix_runtime_parameters:
-                stack.enter_context(
-                    self.weight_session.loaded_parameters(
-                        self._prefix_runtime_parameters,
-                        device=self.device,
-                        dtype=self.dtype,
-                    )
-                )
             with (
                 torch.no_grad(),
                 disable_cache(self.model),
                 eval_context(self.model),
-                disable_hf_kernels(self.model),
+                _traced_runtime_context(),
             ):
                 for batch in batch_iterator:
-                    if not isinstance(batch, Mapping):
-                        raise TypeError(
-                            "Traced streaming calibration batches must be mappings"
-                        )
+                    self._validate_input_contract(batch)
                     values = _move_tensors(dict(batch), self.device)
                     inputs = {name: values[name] for name in prefix.input_names}
                     yield prefix.forward(self.model, **inputs)
@@ -189,7 +274,7 @@ class TracedBoundaryAdapter:
         if not isinstance(sample_batch, Mapping):
             raise TypeError("Traced streaming calibration batches must be mappings")
         candidates = self._prefix_dependency_candidates()
-        discovered = []
+        discovered = list(self._execution_dependencies("prefix")[0])
         values = _move_tensors(dict(sample_batch), self.device)
         inputs = {name: values[name] for name in prefix.input_names}
 
@@ -197,7 +282,7 @@ class TracedBoundaryAdapter:
             torch.no_grad(),
             disable_cache(self.model),
             eval_context(self.model),
-            disable_hf_kernels(self.model),
+            _traced_runtime_context(),
         ):
             while True:
                 pending = tuple(name for name in candidates if name not in discovered)
@@ -208,16 +293,9 @@ class TracedBoundaryAdapter:
                             device=self.device,
                             dtype=self.dtype,
                             include_modules=discovered,
+                            include_parameters=self._prefix_runtime_parameters or (),
                         )
                     )
-                    if self._prefix_runtime_parameters:
-                        stack.enter_context(
-                            self.weight_session.loaded_parameters(
-                                self._prefix_runtime_parameters,
-                                device=self.device,
-                                dtype=self.dtype,
-                            )
-                        )
                     try:
                         with self._detect_prefix_dependency_calls(pending):
                             prefix.forward(self.model, **inputs)
@@ -237,14 +315,13 @@ class TracedBoundaryAdapter:
             "streaming_runtime_parameter_dependencies",
             None,
         )
-        if hook is None:
-            return ()
-        dependencies = hook(stage)
+        dependencies = hook(stage) if callable(hook) else ()
         if dependencies is None:
-            return ()
+            dependencies = ()
         if isinstance(dependencies, str):
             dependencies = (dependencies,)
-        result = tuple(dict.fromkeys(str(name) for name in dependencies))
+        declared = self._execution_dependencies(stage)[1]
+        result = tuple(dict.fromkeys((*map(str, dependencies), *declared)))
         for name in result:
             owner_name, separator, local_name = name.rpartition(".")
             if not separator:
@@ -256,6 +333,70 @@ class TracedBoundaryAdapter:
                     "does not name a direct parameter"
                 )
         return result
+
+    def _execution_dependencies(self, stage):
+        modules, parameters = [], []
+        if self.execution is not None:
+            for (
+                name,
+                module_names,
+                parameter_names,
+            ) in self.execution.runtime_dependencies:
+                if name == stage:
+                    modules.extend(module_names)
+                    parameters.extend(parameter_names)
+        return tuple(dict.fromkeys(modules)), tuple(dict.fromkeys(parameters))
+
+    def _target_load_dependencies(self, index):
+        name = self.targets[index]
+        modules, _parameters = self._execution_dependencies(name)
+        parameters = self._declared_runtime_parameters(name)
+        for dependency in (*modules, *parameters):
+            if any(
+                target != name
+                and (dependency == target or dependency.startswith(target + "."))
+                for target in self.targets
+            ):
+                raise ValueError(
+                    "Runtime dependencies on another quantized target require "
+                    "an explicit propagated boundary"
+                )
+        for dependency in modules:
+            if any(
+                target != name and target.startswith(dependency + ".")
+                for target in self.targets
+            ):
+                raise ValueError(
+                    "Runtime dependency modules must not contain other targets"
+                )
+        return modules, parameters
+
+    def plan_target(self, index):
+        modules, parameters = self._target_load_dependencies(index)
+        return self.weight_session.plan(
+            self.target_subgraphs[index],
+            include_modules=(*self.persistent_modules, *modules),
+            include_parameters=parameters,
+        )
+
+    def plan_group(self, indices: Sequence[int]):
+        """Plan the union working set for one multi-target execution unit."""
+
+        if not indices:
+            raise ValueError("A streaming target group cannot be empty")
+        if len(indices) == 1:
+            return self.plan_target(indices[0])
+        dependencies = [self._target_load_dependencies(index) for index in indices]
+        return self.weight_session.plan_subgraphs(
+            tuple(self.target_subgraphs[index] for index in indices),
+            include_modules=(
+                *self.persistent_modules,
+                *(name for modules, _parameters in dependencies for name in modules),
+            ),
+            include_parameters=tuple(
+                name for _modules, parameters in dependencies for name in parameters
+            ),
+        )
 
     def _prefix_dependency_candidates(self) -> tuple[str, ...]:
         target_ancestors = {""}
@@ -327,11 +468,22 @@ class TracedBoundaryAdapter:
         original = self.model.get_submodule(target_name)
         self.model.set_submodule(target_name, target)
         try:
-            with self.weight_session.loaded(
+            modules, _parameters = self._execution_dependencies(target_name)
+            parameters = tuple(
+                name
+                for name in self._declared_runtime_parameters(target_name)
+                if not name.startswith(target_name + ".")
+            )
+            helper_plan = self.weight_session.plan(
                 subgraph,
+                include_modules=(*self.persistent_modules, *modules),
+                include_parameters=parameters,
+                exclude_modules=(target_name,),
+            )
+            with self.weight_session.loaded_plan(
+                helper_plan,
                 device=self.device,
                 dtype=self.dtype,
-                exclude_modules=(target_name,),
             ):
                 output = subgraph.forward(self.model, **inputs)
         finally:
@@ -340,7 +492,6 @@ class TracedBoundaryAdapter:
         for name in subgraph.consumed_names:
             result.pop(name, None)
         return result
-
 
 def trace_streaming_boundaries(
     *,
@@ -354,47 +505,83 @@ def trace_streaming_boundaries(
     device: torch.device | str = "cpu",
     dtype: torch.dtype = torch.bfloat16,
     tracing_ignore: Sequence[str] = (),
+    targets_per_subgraph: int = 1,
 ) -> TracedBoundaryAdapter:
     """Trace model boundaries with the same implementation used by oneshot."""
 
+    disable_hf_kernels(model)
     plan = trace_sequential_plan(
         model,
         dict(sample_batch),
         sequential_targets,
         tracing_ignore,
-        targets_per_subgraph=1,
+        targets_per_subgraph=targets_per_subgraph,
     )
-    if target_names is not None and tuple(target_names) != plan.target_names:
+    requested_target_names = tuple(target_names) if target_names is not None else None
+    if requested_target_names is not None and (
+        len(requested_target_names) != len(plan.target_names)
+        or set(requested_target_names) != set(plan.target_names)
+    ):
         raise ValueError(
             "Explicit target names differ from the shared sequential trace: "
-            f"expected {plan.target_names}, got {tuple(target_names)}"
+            f"expected {plan.target_names}, got {requested_target_names}"
         )
-
-    target_subgraphs = []
+    projected_groups = []
     required_names: set[str] = set()
-    for target_index in reversed(range(len(plan.target_names))):
-        subgraph_index = plan.target_subgraph_indices[target_index]
-        target_name = plan.target_names[target_index]
-        target_subgraph = _project_through_target(
-            plan.subgraphs[subgraph_index], target_name, required_names
+    groups = [
+        (subgraph_index, tuple(indices))
+        for subgraph_index, indices in groupby(
+            range(len(plan.target_names)),
+            key=lambda index: plan.target_subgraph_indices[index],
         )
-        target_subgraphs.append(target_subgraph)
+    ]
+    for subgraph_index, target_indices in reversed(groups):
+        target_names_in_group = tuple(
+            plan.target_names[index] for index in target_indices
+        )
+        target_subgraph = _project_through_target(
+            plan.subgraphs[subgraph_index],
+            target_names_in_group[-1],
+            required_names,
+            additional_targets=target_names_in_group[:-1],
+        )
+        projected_groups.append(
+            _split_target_subgraph(model, target_subgraph, target_names_in_group)
+        )
         output_node = next(
             node for node in target_subgraph.graph.nodes if node.op == "output"
         )
         required_names.difference_update(output_node.args[0])
         required_names.update(target_subgraph.input_names)
-    target_subgraphs.reverse()
+    target_subgraphs = [
+        subgraph for group in reversed(projected_groups) for subgraph in group
+    ]
     trace_consumed_names(target_subgraphs)
-
-    loader = TargetWeightLoader(
-        model, source, materializer, dtype_policy=dtype_policy
-    )
+    loader = TargetWeightLoader(model, source, materializer, dtype_policy=dtype_policy)
     weight_session = SubgraphWeightSession(
         model, source, materializer, dtype_policy=dtype_policy
     )
+    persistent_modules = tuple(
+        name
+        for name in plan.persistent_module_names
+        if weight_session.has_checkpoint_state(name)
+    )
+    execution = replace(
+        describe_streaming_execution(model, plan.target_names, sample_batch),
+        graph_fingerprint=fingerprint_execution_graph(
+            (plan.subgraphs[0], *target_subgraphs)
+        ),
+    )
 
-    return TracedBoundaryAdapter(
+    specialized_input_names = tuple(
+        dict.fromkeys(
+            str(node.target)
+            for subgraph in plan.subgraphs
+            for node in subgraph.graph.nodes
+            if node.op == "placeholder" and node.meta.get(SPECIALIZED_INPUT_META_KEY)
+        )
+    )
+    adapter = TracedBoundaryAdapter(
         model=model,
         plan=plan,
         loader=loader,
@@ -402,4 +589,9 @@ def trace_streaming_boundaries(
         device=torch.device(device),
         dtype=dtype,
         _target_subgraphs=tuple(target_subgraphs),
+        persistent_modules=persistent_modules,
+        execution=execution,
+        specialized_input_names=specialized_input_names,
     )
+    adapter.input_contract = adapter._input_contract(sample_batch)
+    return adapter

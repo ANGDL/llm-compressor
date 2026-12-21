@@ -1,15 +1,28 @@
 import pytest
 import torch
+from compressed_tensors.quantization import (
+    QuantizationStrategy,
+    QuantizationType,
+    preset_name_to_scheme,
+)
+from compressed_tensors.quantization.lifecycle import fake_quantize
 from compressed_tensors.quantization.quant_args import QuantizationArgs
+from compressed_tensors.quantization.utils import calculate_qparams
+from compressed_tensors.utils import patch_attr
+from compressed_tensors.utils.impl_backend import ImplBackend
+from compressed_tensors.utils.triton import triton
 
+import llmcompressor.observers.grid_search as grid_search_module
 import llmcompressor.observers.imatrix as imatrix
+from llmcompressor.modifiers.utils.hooks import HooksMixin
+from llmcompressor.observers.base import Observer
+from llmcompressor.observers.grid_search import _make_grid_points
+from llmcompressor.observers.helpers import flatten_for_calibration
 from llmcompressor.observers.imatrix import (
+    _grid_search,
     accumulate_imatrix_statistics,
     make_empty_imatrix_statistics,
 )
-from llmcompressor.modifiers.utils.hooks import HooksMixin
-from llmcompressor.observers.base import Observer
-from llmcompressor.observers.imatrix import _grid_search
 
 
 def test_shared_statistics_primitives_match_sum_squared_definition():
@@ -321,8 +334,10 @@ class TestBasicFunctionality:
             module_imatrix,
             strategy="channel",
             importance=torch.ones(8),
+            grid=20,
             norm=2.4,
             maxshrink=0.20,
+            magnitude_normalization=False,
         )
         obs_uniform = Observer.load_from_registry(
             "memoryless_mse", base_name="weight", args=args_uniform
@@ -442,7 +457,14 @@ class TestValidation:
             observer_kwargs={"grid": 20},
         )
         obs_imatrix = _make_observer(
-            module_imatrix, strategy="channel", importance=importance, strict=False
+            module_imatrix,
+            strategy="channel",
+            importance=importance,
+            strict=False,
+            maxshrink=0.20,
+            grid=20,
+            norm=2.4,
+            magnitude_normalization=False,
         )
         obs_uniform = Observer.load_from_registry(
             "memoryless_mse", base_name="weight", args=args_uniform
@@ -755,3 +777,460 @@ class TestHookDisabling:
 
         module(torch.randn(2, 8))
         assert observer._imatrix_count.item() > 0
+
+
+def _assert_imatrix_eager_triton_parity(
+    args,
+    observed,
+    importance,
+    *,
+    maxshrink,
+    patience,
+    grid,
+    norm,
+    expand,
+    magnitude_normalization=False,
+    grid_type=None,
+):
+    """Check exact ranges, qparams, and fake-quantized weights across backends."""
+    search_args = (observed, args, maxshrink, patience, grid, norm)
+    search_kwargs = {
+        "expand": expand,
+        "importance_weights": importance,
+        "magnitude_normalization": magnitude_normalization,
+        "grid_type": grid_type,
+    }
+    eager = ImplBackend.call("_grid_search_observer", *search_args, **search_kwargs)
+    triton = ImplBackend.call(
+        "_grid_search_observer_triton", *search_args, **search_kwargs
+    )
+
+    assert torch.equal(eager[0], triton[0])
+    assert torch.equal(eager[1], triton[1])
+
+    scales_and_zps = [
+        calculate_qparams(
+            min_vals=bounds[0],
+            max_vals=bounds[1],
+            quantization_args=args,
+            global_scale=None,
+        )
+        for bounds in (eager, triton)
+    ]
+    assert torch.equal(scales_and_zps[0][0], scales_and_zps[1][0])
+    assert torch.equal(scales_and_zps[0][1], scales_and_zps[1][1])
+
+    qdq_weights = []
+    for scales, zero_points in scales_and_zps:
+        with patch_attr(args, "strategy", QuantizationStrategy.TOKEN):
+            qdq_weights.append(
+                fake_quantize(
+                    observed,
+                    scales.unsqueeze(-1),
+                    zero_points.unsqueeze(-1),
+                    args,
+                ).to(observed.dtype)
+            )
+    assert torch.equal(qdq_weights[0], qdq_weights[1])
+
+
+@pytest.mark.parametrize("device", ["cuda", "xpu"])
+@pytest.mark.parametrize("group_size", [16, 1024], ids=["packed", "split"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("norm", [2.0, 2.4, 2.8, 3.0])
+def test_mse_and_imatrix_unit_weights_share_grid_choices(
+    group_size, dtype, norm, device
+):
+    """Unit importance must preserve the unweighted error path's grid choice."""
+    device_module = getattr(torch, device, None)
+    if device_module is None or not device_module.is_available():
+        pytest.skip(f"{device} is not available")
+
+    args = QuantizationArgs(
+        num_bits=4,
+        strategy=QuantizationStrategy.GROUP,
+        group_size=group_size,
+        symmetric=True,
+    )
+    torch.manual_seed(0)
+    observed = flatten_for_calibration(
+        torch.randn(1, group_size, device=device, dtype=dtype), "weight", args
+    )
+    importance = flatten_for_calibration(
+        torch.ones(1, group_size, device=device), "weight", args
+    )
+    # Zero patience should scan the same full grid for eager and Triton.
+    search_args = (observed, args, 0.8, 0, 10.0, norm)
+    eager_mse = ImplBackend.call("_grid_search_observer", *search_args)
+    eager_imatrix = ImplBackend.call(
+        "_grid_search_observer",
+        *search_args,
+        importance_weights=importance,
+    )
+    triton_mse = ImplBackend.call("_grid_search_observer_triton", *search_args)
+    triton_imatrix = ImplBackend.call(
+        "_grid_search_observer_triton",
+        *search_args,
+        importance_weights=importance,
+    )
+
+    for mse_bounds, imatrix_bounds in (
+        (eager_mse, eager_imatrix),
+        (triton_mse, triton_imatrix),
+        (eager_mse, triton_mse),
+        (eager_imatrix, triton_imatrix),
+    ):
+        assert torch.equal(mse_bounds[0], imatrix_bounds[0])
+        assert torch.equal(mse_bounds[1], imatrix_bounds[1])
+
+
+@pytest.mark.parametrize(
+    "preset,observed_shape,maxshrink,patience,grid,expand,"
+    "magnitude_normalization,grid_type",
+    [
+        pytest.param(
+            "W4A16",
+            (16, 128),
+            0.95,
+            5,
+            20.0,
+            1.0,
+            False,
+            None,
+            id="w4a16",
+        ),
+        pytest.param(
+            "NVFP4A16",
+            (8, 1024),
+            1.0 - 0.8 / 1.8,
+            1000,
+            200.0,
+            1.8,
+            False,
+            None,
+            id="nvfp4a16",
+        ),
+        pytest.param(
+            "MXFP4A16",
+            (8, 128),
+            0.95,
+            0,
+            20.0,
+            1.0,
+            True,
+            "exponential",
+            id="mxfp4",
+        ),
+    ],
+)
+@pytest.mark.parametrize("device", ["cuda", "xpu"])
+@pytest.mark.parametrize("norm", [2.0, 2.4, 2.8, 3.0])
+def test_imatrix_triton_matches_eager_for_realistic_schemes(
+    preset,
+    observed_shape,
+    maxshrink,
+    patience,
+    grid,
+    expand,
+    norm,
+    magnitude_normalization,
+    grid_type,
+    device,
+):
+    """Representative W4A16, NVFP4A16, and MXFP4 cases match across backends."""
+    device_module = getattr(torch, device, None)
+    if device_module is None or not device_module.is_available():
+        pytest.skip(f"{device} is not available")
+
+    args = preset_name_to_scheme(preset, ["Linear"]).weights
+    torch.manual_seed(0)
+    observed = flatten_for_calibration(
+        torch.randn(*observed_shape, device=device, dtype=torch.bfloat16),
+        "weight",
+        args,
+    )
+    importance = flatten_for_calibration(
+        torch.linspace(0.2, 2.0, observed_shape[-1], device=device)
+        .unsqueeze(0)
+        .expand(*observed_shape),
+        "weight",
+        args,
+    )
+
+    _assert_imatrix_eager_triton_parity(
+        args,
+        observed,
+        importance,
+        maxshrink=maxshrink,
+        patience=patience,
+        grid=grid,
+        norm=norm,
+        expand=expand,
+        magnitude_normalization=magnitude_normalization,
+        grid_type=grid_type,
+    )
+
+    if preset == "MXFP4A16":
+        linear_grid_points = _make_grid_points(maxshrink, grid, "linear")
+        exponential_grid_points = _make_grid_points(maxshrink, grid, "exponential")
+        assert linear_grid_points[-1] in exponential_grid_points
+
+        search_args = (observed, args, maxshrink, patience, grid, norm)
+        search_kwargs = {
+            "expand": expand,
+            "importance_weights": importance,
+            "magnitude_normalization": magnitude_normalization,
+        }
+        linear_bounds = ImplBackend.call(
+            "_grid_search_observer",
+            *search_args,
+            **search_kwargs,
+            grid_type="linear",
+        )
+        exponential_bounds = ImplBackend.call(
+            "_grid_search_observer",
+            *search_args,
+            **search_kwargs,
+            grid_type="exponential",
+        )
+
+        linear_qparams = calculate_qparams(
+            min_vals=linear_bounds[0],
+            max_vals=linear_bounds[1],
+            quantization_args=args,
+            global_scale=None,
+        )
+        exponential_qparams = calculate_qparams(
+            min_vals=exponential_bounds[0],
+            max_vals=exponential_bounds[1],
+            quantization_args=args,
+            global_scale=None,
+        )
+        assert torch.equal(linear_qparams[0], exponential_qparams[0])
+        assert torch.equal(linear_qparams[1], exponential_qparams[1])
+
+        qdq_weights = []
+        for scales, zero_points in (linear_qparams, exponential_qparams):
+            with patch_attr(args, "strategy", QuantizationStrategy.TOKEN):
+                qdq_weights.append(
+                    fake_quantize(
+                        observed,
+                        scales.unsqueeze(-1),
+                        zero_points.unsqueeze(-1),
+                        args,
+                    ).to(observed.dtype)
+                )
+        assert torch.equal(qdq_weights[0], qdq_weights[1])
+
+
+@pytest.mark.skipif(
+    not torch.accelerator.is_available()
+    or torch.accelerator.current_accelerator().type != "cuda",
+    reason="requires CUDA Triton",
+)
+@pytest.mark.parametrize("group_size", [16, 1024], ids=["packed", "split"])
+def test_imatrix_fp8_triton_compiles_on_sm80(monkeypatch, group_size):
+    """FP8 grid search must compile on A100 even without native E4M3 support."""
+    device_module = torch.get_device_module()
+    device_capability = device_module.get_device_capability()
+    if device_capability < (8, 0):
+        pytest.skip("SM80 is the minimum architecture used by this regression")
+
+    args = QuantizationArgs(
+        num_bits=8,
+        type=QuantizationType.FLOAT,
+        symmetric=True,
+        strategy=QuantizationStrategy.CHANNEL,
+    )
+    observed = torch.randn(2, 1, group_size, device="cuda", dtype=torch.bfloat16)
+    importance = torch.linspace(0.5, 2.0, group_size, device="cuda")
+    search_args = (observed, args, 0.9, 2, 5.0, 2.0)
+    search_kwargs = {
+        "importance_weights": importance,
+    }
+    expected = ImplBackend.call("_grid_search_observer", *search_args, **search_kwargs)
+
+    # Compile as if this were an A100, including when the test runs on a newer GPU.
+    monkeypatch.setattr(triton.knobs.runtime, "override_arch", "sm80")
+    monkeypatch.setattr(
+        device_module, "get_device_capability", lambda *args, **kwargs: (8, 0)
+    )
+    try:
+        actual = ImplBackend.call(
+            "_grid_search_observer_triton", *search_args, **search_kwargs
+        )
+    except RuntimeError as error:
+        # On newer GPUs, the SM80 target compiles but its binary cannot run.
+        if device_capability > (8, 0) and "no kernel image" in str(error):
+            return
+        raise
+
+    assert torch.equal(expected[0], actual[0])
+    assert torch.equal(expected[1], actual[1])
+
+
+@pytest.mark.skipif(
+    not torch.accelerator.is_available()
+    or torch.accelerator.current_accelerator().type != "cuda",
+    reason="requires CUDA Triton",
+)
+def test_imatrix_fp8_e4b15_matches_native(monkeypatch):
+    """The E4B15 path selects the same grid point as native E4NV."""
+    if torch.get_device_module().get_device_capability()[0] < 9:
+        pytest.skip("native E4NV is needed to compare both conversion paths")
+
+    args = QuantizationArgs(
+        num_bits=8,
+        type=QuantizationType.FLOAT,
+        symmetric=True,
+        strategy=QuantizationStrategy.CHANNEL,
+    )
+    observed = torch.linspace(-2.0, 2.0, 64, device="cuda", dtype=torch.bfloat16)
+    observed = observed.reshape(2, 1, 32)
+    importance = torch.linspace(0.5, 2.0, 32, device="cuda")
+    search_args = (observed, args, 0.9, 2, 5.0, 2.0)
+    search_kwargs = {
+        "importance_weights": importance,
+    }
+
+    monkeypatch.setattr(grid_search_module, "_is_fp8_supported", lambda device: True)
+    native = ImplBackend.call(
+        "_grid_search_observer_triton", *search_args, **search_kwargs
+    )
+    monkeypatch.setattr(grid_search_module, "_is_fp8_supported", lambda device: False)
+    e4b15 = ImplBackend.call(
+        "_grid_search_observer_triton", *search_args, **search_kwargs
+    )
+
+    assert torch.equal(native[0], e4b15[0])
+    assert torch.equal(native[1], e4b15[1])
+
+
+@pytest.mark.parametrize("device", ["cuda", "xpu"])
+@pytest.mark.parametrize("norm", [2.0, 2.4, 2.8, 3.0])
+def test_imatrix_nvfp4_bf16_grid_choice_matches_eager(norm, device):
+    """A Llama-derived BF16 case chooses the same NVFP4 grid point."""
+    device_module = getattr(torch, device, None)
+    if device_module is None or not device_module.is_available():
+        pytest.skip(f"{device} is not available")
+
+    args = preset_name_to_scheme("NVFP4A16", ["Linear"]).weights
+    observed = torch.tensor(
+        [
+            0.0078125,
+            0.00439453125,
+            -0.00092315673828125,
+            0.006439208984375,
+            0.0078125,
+            0.0130615234375,
+            0.0067138671875,
+            0.004974365234375,
+            -0.00567626953125,
+            -0.0147705078125,
+            -0.00185394287109375,
+            0.00130462646484375,
+            -0.0057373046875,
+            0.01251220703125,
+            0.0133056640625,
+            -0.00174713134765625,
+        ],
+        device=device,
+        dtype=torch.bfloat16,
+    ).reshape(1, 1, 1, 16)
+    importance = torch.tensor(
+        [
+            0.0008253254927694798,
+            0.002562405075877905,
+            0.0028008718509227037,
+            0.001142465160228312,
+            0.001915410510264337,
+            0.0009209896088577807,
+            0.0016524026868864894,
+            0.002158285351470113,
+            0.0010275698732584715,
+            0.0035809692926704884,
+            0.00206969166174531,
+            0.0017336469609290361,
+            0.0008845608099363744,
+            0.0036817658692598343,
+            0.007513321004807949,
+            0.0026003867387771606,
+        ],
+        device=device,
+        dtype=torch.float32,
+    ).reshape(1, 1, 1, 16)
+    _assert_imatrix_eager_triton_parity(
+        args,
+        observed,
+        importance,
+        maxshrink=1.0 - 0.8 / 1.8,
+        patience=1000,
+        grid=200.0,
+        norm=norm,
+        expand=1.8,
+    )
+
+
+@pytest.mark.parametrize("device", ["cuda", "xpu"])
+@pytest.mark.parametrize("norm", [2.0, 2.4, 2.8, 3.0])
+def test_imatrix_nvfp4_bf16_weighted_power_matches_eager(norm, device):
+    """Match eager's weighted error power for this BF16 NVFP4 case."""
+    device_module = getattr(torch, device, None)
+    if device_module is None or not device_module.is_available():
+        pytest.skip(f"{device} is not available")
+
+    args = preset_name_to_scheme("NVFP4A16", ["Linear"]).weights
+    observed = torch.tensor(
+        [
+            -0.013671875,
+            0.01007080078125,
+            -0.001068115234375,
+            -0.0050048828125,
+            -0.01275634765625,
+            -0.005645751953125,
+            -0.0169677734375,
+            0.000766754150390625,
+            -0.0045166015625,
+            0.012939453125,
+            0.004547119140625,
+            -5.340576171875e-05,
+            -0.0036163330078125,
+            -0.002349853515625,
+            0.006927490234375,
+            0.01318359375,
+        ],
+        device=device,
+        dtype=torch.bfloat16,
+    ).reshape(1, 1, 1, 16)
+    importance = torch.tensor(
+        [
+            0.002571985125541687,
+            0.0014283129712566733,
+            0.0010594911873340607,
+            0.005643679294735193,
+            0.002667697612196207,
+            0.0023365672677755356,
+            0.0015463161980733275,
+            0.010683584958314896,
+            0.0014458026271313429,
+            0.0011119716800749302,
+            0.0010083864908665419,
+            14119.0341796875,
+            0.0009728227159939706,
+            0.00145068415440619,
+            0.010342647321522236,
+            0.0010723379673436284,
+        ],
+        device=device,
+        dtype=torch.float32,
+    ).reshape(1, 1, 1, 16)
+    _assert_imatrix_eager_triton_parity(
+        args,
+        observed,
+        importance,
+        maxshrink=1.0 - 0.8 / 1.8,
+        patience=1000,
+        grid=200.0,
+        norm=norm,
+        expand=1.8,
+    )

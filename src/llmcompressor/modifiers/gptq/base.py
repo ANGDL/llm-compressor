@@ -1,4 +1,5 @@
 import contextlib
+from time import perf_counter
 from typing import Literal
 
 import torch
@@ -26,10 +27,12 @@ from llmcompressor.core import Event, State
 from llmcompressor.modifiers import Modifier
 from llmcompressor.modifiers.gptq.gptq_quantize import quantize_weight
 from llmcompressor.modifiers.gptq.helpers import (
-    accumulate_hessian,
-    assign_batches,
-    make_empty_hessian,
+    GPTQ_PRECISION,
+    accumulate_hessian_,
+    iter_batches,
+    make_empty_gptq_statistics,
     prepare_batch,
+    quantization_batch_peak_bytes,
     update_batch_qparams,
 )
 from llmcompressor.modifiers.quantization.calibration import (
@@ -37,6 +40,7 @@ from llmcompressor.modifiers.quantization.calibration import (
     update_qparams,
 )
 from llmcompressor.modifiers.quantization.quantization import QuantizationMixin
+from llmcompressor.modifiers.utils.pytorch_helpers import get_current_loss_mask
 from llmcompressor.observers import ACTIVATION_OBS
 from llmcompressor.sentinel import Sentinel
 from llmcompressor.utils.dist import broadcast_qparams_and_cleanup
@@ -44,7 +48,12 @@ from llmcompressor.utils.metric_logging import CompressionLogger
 
 __all__ = ["GPTQModifier"]
 
-_GPTQ_Q_PARAMS = ["weight", "weight_scale", "weight_zero_point"]
+_GPTQ_Q_PARAMS = [
+    "weight",
+    "weight_scale",
+    "weight_zero_point",
+    "weight_global_scale",
+]
 
 
 class GPTQModifier(Modifier, QuantizationMixin):
@@ -96,9 +105,11 @@ class GPTQModifier(Modifier, QuantizationMixin):
         activation ordering, which achieves best accuracy recovery with no runtime cost.
         For more information, see https://github.com/vllm-project/vllm/pull/8135.
     :param batched_quantization: Controls batching of same-shape modules (e.g.
-        linearized MoE experts). ``"auto"`` (the default) limits batches to 75% of
-        available CUDA memory. A positive integer sets a maximum batch size without
-        consulting available memory. ``None`` disables batching.
+        linearized MoE experts). ``"auto"`` (the default) predicts the largest
+        batch whose stacked weights and Hessians fit in the reusable device
+        memory after an allocator reserve. A positive integer sets a maximum
+        batch size without consulting available memory. ``None`` disables
+        batching.
 
     :param config_groups: dictionary specifying quantization schemes to apply to target
         modules. Modules not matching a scheme target will NOT be quantized.
@@ -138,6 +149,8 @@ class GPTQModifier(Modifier, QuantizationMixin):
     _num_samples: dict[torch.nn.Module, torch.Tensor] = PrivateAttr(
         default_factory=dict
     )
+    # Sequence counts normalize H. Empty routed calls still count as sequences.
+    _num_rows: dict[torch.nn.Module, int] = PrivateAttr(default_factory=dict)
     _num_compressed_modules: int = PrivateAttr(default=0)
     _rtn_fallback_module_names: list[str] = PrivateAttr(default_factory=list)
 
@@ -148,16 +161,23 @@ class GPTQModifier(Modifier, QuantizationMixin):
             raise ValueError("batched_quantization must be a positive integer")
         return value
 
-    def resolve_quantization_config(self) -> QuantizationConfig:
-        config = super().resolve_quantization_config()
+    def resolve_quantization_config(
+        self, has_calibration_data: bool = False
+    ) -> QuantizationConfig:
+        config = super().resolve_quantization_config(
+            has_calibration_data=has_calibration_data
+        )
 
-        def resolve_actorder(existing):
-            # sentinel default only overrides if existing is None
+        def resolve_actorder(weights):
+            existing = weights.actorder
+            is_set = "actorder" in weights.model_fields_set
+
+            # sentinel default only overrides if actorder is not set
             if self.actorder == Sentinel("static"):
-                return ActivationOrdering.STATIC if existing is None else existing
+                return existing if is_set else ActivationOrdering.STATIC
 
             # user-provided value always attempts to override
-            if existing is None or self.actorder == existing:
+            if not is_set or self.actorder == existing:
                 return self.actorder
 
             # if existing provided and conflicts
@@ -180,7 +200,7 @@ class GPTQModifier(Modifier, QuantizationMixin):
                 QuantizationStrategy.BLOCK,
             ):
                 # Apply modifier-level actorder to already-constructed QuantizationArgs.
-                scheme.weights.actorder = resolve_actorder(scheme.weights.actorder)
+                scheme.weights.actorder = resolve_actorder(scheme.weights)
 
         return config
 
@@ -192,7 +212,7 @@ class GPTQModifier(Modifier, QuantizationMixin):
         """
         # apply config to model and prepare calibration hooks
         if QuantizationMixin.has_config(self):
-            QuantizationMixin.initialize_quantization(self, state.model)
+            QuantizationMixin.initialize_quantization(self, state)
 
         # prepare module names
         self._module_names = {
@@ -207,20 +227,17 @@ class GPTQModifier(Modifier, QuantizationMixin):
     def on_calibration_start(self, state: State, event: Event, **kwargs):
         # register quantization calibration hooks
         # assume quantization has been initialized by this modifier or one before it
-        QuantizationMixin.start_calibration(self, state.model)
+        if not state.layerwise_calibration:
+            QuantizationMixin.start_calibration(self, state.model)
 
         # register gptq hooks
         added_hook = False
         for _, module in match_named_modules(
             state.model, self.resolved_targets, self.ignore
         ):
-            if getattr_chain(module, "quantization_scheme.weights", None) is not None:
-                # HACK: previously, embeddings were not quantized because they were not
-                # accessible by the layer compressor. For now, we manually ignore it,
-                # but in the FUTURE this should be ignored by the user
-                if not isinstance(module, torch.nn.Embedding):
-                    self.register_hook(module, self.calibrate_module, "forward")
-                    added_hook = True
+            if self._is_calibrated(module):
+                self.register_hook(module, self.calibrate_module, "forward")
+                added_hook = True
 
         if not added_hook:
             raise ValueError(
@@ -229,20 +246,95 @@ class GPTQModifier(Modifier, QuantizationMixin):
             )
 
     def on_sequential_epoch_end(
-        self, state: State, event: Event, modules: list[torch.nn.Module], **kwargs
+        self, state: State, event: Event, modules: dict[str, torch.nn.Module], **kwargs
     ):
-        modules = [module for module in modules if is_module_quantized(module)]
-        observe(modules, base_name="weight")
+        modules = [module for module in modules.values() if is_module_quantized(module)]
         self.sync_obs_act_stats(modules)
         update_qparams(modules, ACTIVATION_OBS, only_update_onload=not is_src())
+        observe(modules, base_name="weight")
+        self._add_empty_hessians(modules)
         self.compress_modules()
+
+    def _init_statistics(self, module: torch.nn.Module) -> None:
+        self._hessians[module], self._num_samples[module] = make_empty_gptq_statistics(
+            module, device=get_execution_device(module)
+        )
+        self._num_rows[module] = 0
+
+    def _add_empty_hessians(self, modules: list[torch.nn.Module]) -> None:
+        """Include eligible targets whose forward hook never ran."""
+        for module in modules:
+            if module not in self._num_samples and self._is_calibrated(module):
+                self._init_statistics(module)
+
+    def _replace_empty_hessians_with_identity(
+        self, modules: list[torch.nn.Module]
+    ) -> None:
+        """Use RTN only when no input rows contributed to the Hessian."""
+        unobserved = []
+        for module in modules:
+            # Precomputed Hessians supplied without routing metadata retain
+            # their original statistics.
+            if self._num_rows.pop(module, None) == 0:
+                self._hessians[module].diagonal().fill_(1)
+                self._num_samples[module].fill_(1)
+                unobserved.append(module)
+
+        if unobserved:
+            names = [self._module_names[module] for module in unobserved]
+            logger.warning(
+                f"{len(unobserved)} quantized module(s) received no calibration "
+                f"inputs and will use round-to-nearest quantization: {names[:10]}"
+            )
 
     def on_calibration_end(self, state: State, event: Event, **kwargs):
         """
         Finish calibrating by removing observers and calibration hooks
         """
-        QuantizationMixin.end_calibration(self, state.model)
+        if not state.layerwise_calibration:
+            QuantizationMixin.end_calibration(self, state.model)
         self.remove_hooks()  # remove gptq hooks
+
+    def estimate_sequential_memory(
+        self, module: torch.nn.Module, num_tokens: int
+    ) -> tuple[int, int]:
+        """
+        Estimate the Hessian held for a module until its subgraph is compressed, and
+        the temporary memory needed to compress it
+
+        :param module: module belonging to the subgraph being calibrated
+        :param num_tokens: number of calibration tokens, unused
+        :return: tuple of (held, scratch) bytes
+        """
+        if not self._is_calibrated(module):
+            return 0, 0
+
+        # the Hessian is allocated from the weight's second dimension whatever its
+        # shape, see `make_empty_hessian`
+        num_columns = module.weight.shape[1]
+        held = num_columns * num_columns * GPTQ_PRECISION.itemsize
+
+        # batched_quantization="auto" sizes batches to the memory left over at
+        # compression time, so only a batch of one module has to fit
+        batch_size = (
+            self.batched_quantization
+            if isinstance(self.batched_quantization, int)
+            else 1
+        )
+        scratch = quantization_batch_peak_bytes(module, batch_size, self.block_size)
+
+        return held, scratch
+
+    def _is_calibrated(self, module: torch.nn.Module) -> bool:
+        """Whether this modifier accumulates a Hessian for the module"""
+        # HACK: previously, embeddings were not quantized because they were not
+        # accessible by the layer compressor. For now, we manually ignore it,
+        # but in the FUTURE this should be ignored by the user
+        return (
+            module in self._module_names
+            and getattr_chain(module, "quantization_scheme.weights", None) is not None
+            and not isinstance(module, torch.nn.Embedding)
+        )
 
     def calibrate_module(
         self,
@@ -261,20 +353,15 @@ class GPTQModifier(Modifier, QuantizationMixin):
         # Assume that first argument is the input
         inp = args[0]
 
-        # Initialize hessian if not present
         if module not in self._num_samples:
-            self._hessians[module] = make_empty_hessian(
-                module, device=get_execution_device(module)
-            )
-            self._num_samples[module] = torch.zeros(
-                tuple(), device=get_execution_device(module)
-            )
+            self._init_statistics(module)
 
-        self._hessians[module], self._num_samples[module] = accumulate_hessian(
+        self._num_rows[module] += accumulate_hessian_(
             inp,
             module,
             self._hessians[module],
             self._num_samples[module],
+            mask=get_current_loss_mask(),
         )
 
     def compress_modules(self):
@@ -283,16 +370,17 @@ class GPTQModifier(Modifier, QuantizationMixin):
         """
         ### Not Distributed
         if not is_distributed():
-            self.compress_module_list(list(self._num_samples.keys()))
+            self.compress_module_list(list(self._num_samples))
             return
 
         ### Distributed
         rank = dist.get_rank()
         world_size = dist.get_world_size()
 
-        # Assign modules to ranks
+        # Break equal-width ties identically even when ranks routed different
+        # experts first. Reductions and broadcasts must use the same order.
         module_list, rank_to_modules, module_to_rank = greedy_bin_packing(
-            list(self._hessians.keys()),
+            sorted(self._hessians, key=self._module_names.__getitem__),
             world_size,
             item_weight_fn=lambda mod: self._hessians[mod].shape[0],
         )
@@ -305,12 +393,24 @@ class GPTQModifier(Modifier, QuantizationMixin):
         # broadcast compressed modules to each rank
         broadcast_qparams_and_cleanup(module_list, module_to_rank, _GPTQ_Q_PARAMS)
 
-    def compress_module_list(self, module_list):
-        for batch in assign_batches(
-            module_list, self.batched_quantization, self.block_size
+    def compress_module_list(
+        self,
+        module_list,
+        *,
+        batch_size_cap: int | None = None,
+    ):
+        # Both the sequential lifecycle and streaming owner updates enter here.
+        self._replace_empty_hessians_with_identity(module_list)
+        for batch in iter_batches(
+            module_list,
+            self.batched_quantization,
+            self.block_size,
+            batch_size_cap=batch_size_cap,
         ):
             quant_args = getattr_chain(batch[0], "quantization_scheme.weights")
+            qparams_started = perf_counter()
             batch_qparams = [module.weight_observer.get_qparams() for module in batch]
+            qparams_elapsed = perf_counter() - qparams_started
             names = [self._module_names[module] for module in batch]
             logger.info(f"Quantizing {len(batch)} module(s): {names}")
 
@@ -319,6 +419,7 @@ class GPTQModifier(Modifier, QuantizationMixin):
                 disable_offloading(),
                 contextlib.ExitStack() as ctx_stack,
             ):
+                prepare_started = perf_counter()
                 (
                     weights,
                     hessians,
@@ -331,11 +432,13 @@ class GPTQModifier(Modifier, QuantizationMixin):
                     self._hessians,
                     self._num_samples,
                 )
+                prepare_elapsed = perf_counter() - prepare_started
 
                 comp_loggers = [
                     ctx_stack.enter_context(CompressionLogger(module))
                     for module in batch
                 ]
+                quantize_started = perf_counter()
                 quantized, losses, used_rtn_fallback = quantize_weight(
                     weights=weights,
                     hessians=hessians,
@@ -345,6 +448,23 @@ class GPTQModifier(Modifier, QuantizationMixin):
                     quant_args=quant_args,
                     blocksize=self.block_size,
                     percdamp=self.dampening_frac,
+                    consume_inputs=True,
+                )
+                quantize_elapsed = perf_counter() - quantize_started
+                observer_stage = (
+                    "imatrix"
+                    if any(
+                        "IMatrix" in type(module.weight_observer).__name__
+                        for module in batch
+                    )
+                    else "weight_qparams"
+                )
+                logger.info(
+                    f"GPTQ | stage timing | modules={len(batch)} | "
+                    f"observer_stage={observer_stage} | "
+                    f"weight_qparams_s={qparams_elapsed:.2f} | "
+                    f"prepare_s={prepare_elapsed:.2f} | "
+                    f"gptq_quantize_s={quantize_elapsed:.2f}"
                 )
                 for index, comp_logger in enumerate(comp_loggers):
                     comp_logger.set_results(name="GPTQ", loss=losses[index].item())
@@ -361,10 +481,21 @@ class GPTQModifier(Modifier, QuantizationMixin):
                     quant_args,
                 )
                 self._num_compressed_modules += len(batch)
+                del weights, hessians, scales, zero_points, global_scales
+                del quantized, losses, used_rtn_fallback, batch_qparams
 
     def _reduce_hessian_to_target_rank(self, module_list, module_to_rank):
         rank = dist.get_rank()
-        pending_comms = []
+        if not module_list:
+            return
+        # One collective for row counts, independent of the sequence counts
+        # used for normalization. Avoid a device synchronization per expert.
+        rows = torch.tensor(
+            [self._num_rows[module] for module in module_list],
+            dtype=torch.int64,
+            device=self._hessians[module_list[0]].device,
+        )
+        pending_comms = [dist.all_reduce(rows, async_op=True)]
         for module in module_list:
             target_rank = module_to_rank[module]
             pending_comms.append(
@@ -387,6 +518,11 @@ class GPTQModifier(Modifier, QuantizationMixin):
                 self._hessians.pop(module, None)
                 self._num_samples.pop(module, None)
         wait_for_comms(pending_comms)
+        self._num_rows = {
+            module: count
+            for module, count in zip(module_list, rows.tolist())
+            if module_to_rank[module] == rank
+        }
 
     def _log_rtn_fallback_summary(self):
         """Log a summary when modules used RTN because GPTQ failed."""
@@ -427,6 +563,7 @@ class GPTQModifier(Modifier, QuantizationMixin):
 
         self._hessians = dict()
         self._num_samples = dict()
+        self._num_rows.clear()
         self._num_compressed_modules = 0
         self._rtn_fallback_module_names = []
 
